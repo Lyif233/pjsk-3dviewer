@@ -26,3 +26,7 @@ dist-ssr
 # Local 3D offline cache (manual on-demand disk cache)
 cache/
 coverage/
+
+# Local AI agent instructions
+AGENTS.md
+
