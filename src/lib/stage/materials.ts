@@ -45,6 +45,11 @@ const FRAGMENT_SHADER = /* glsl */ `
   uniform vec3 skinColor;
   uniform vec3 skinShadow;
   uniform vec3 lightDir;
+  uniform vec3 lightColor;
+  uniform float lightIntensity;
+  uniform float shadowStrength;
+  uniform vec3 ambientTint;
+  uniform float rimIntensity;
   varying vec2 vUv;
   varying vec3 vViewNormal;
   varying vec3 vViewPos;
@@ -58,19 +63,53 @@ const FRAGMENT_SHADER = /* glsl */ `
       float skin = hasValueTex > 0.5 ? step(0.5, texture2D(valueTex, vUv).r) : 0.0;
       vec3 lit = mix(base.rgb, base.rgb * skinColor, skin);
       shadow = mix(shadow, base.rgb * skinShadow, skin);
+      vec3 litTinted = lit * lightColor * lightIntensity;
+      vec3 shadowAdjusted = mix(lit, shadow, clamp(shadowStrength, 0.0, 1.0));
+      if (shadowStrength > 1.0) {
+        shadowAdjusted *= mix(1.0, 0.55, clamp(shadowStrength - 1.0, 0.0, 0.5) * 2.0);
+      }
+      vec3 shadowTinted = shadowAdjusted * ambientTint * mix(vec3(1.0), lightColor, 0.25) * mix(1.0, lightIntensity, 0.35);
       vec3 n = normalize(vViewNormal) * (gl_FrontFacing ? 1.0 : -1.0);
       float ndl = dot(n, lightDir) * 0.5 + 0.5;
       float light = mix(1.0, smoothstep(0.44, 0.50, ndl), shade);
-      vec3 color = mix(shadow, lit, light);
+      vec3 color = mix(shadowTinted, litTinted, light);
       float rim = pow(1.0 - clamp(dot(n, normalize(vViewPos)), 0.0, 1.0), 4.0);
-      color += rim * 0.10 * light * shade;
+      color += rim * rimIntensity * light * shade * lightColor;
       gl_FragColor = vec4(color, 1.0);
     #endif
     #include <colorspace_fragment>
   }
 `
 
-const KEY_LIGHT_DIR = { value: new THREE.Vector3(-0.35, 0.55, 0.76).normalize() }
+const SHARED_UNIFORMS = {
+  lightDir: { value: new THREE.Vector3(-0.35, 0.55, 0.76).normalize() },
+  lightColor: { value: new THREE.Color('#ffffff') },
+  lightIntensity: { value: 1.0 },
+  shadowStrength: { value: 1.0 },
+  ambientTint: { value: new THREE.Color('#ffffff') },
+  rimIntensity: { value: 0.1 },
+  outlineWidth: { value: 0.0016 },
+}
+
+export interface ToonLightingUniformUpdate {
+  lightDir?: THREE.Vector3
+  lightColor?: string
+  lightIntensity?: number
+  shadowStrength?: number
+  ambientTint?: string
+  rimIntensity?: number
+  outlineWidth?: number
+}
+
+export function updateToonLightingUniforms(update: ToonLightingUniformUpdate): void {
+  if (update.lightDir) SHARED_UNIFORMS.lightDir.value.copy(update.lightDir).normalize()
+  if (update.lightColor !== undefined) SHARED_UNIFORMS.lightColor.value.set(update.lightColor)
+  if (update.lightIntensity !== undefined) SHARED_UNIFORMS.lightIntensity.value = update.lightIntensity
+  if (update.shadowStrength !== undefined) SHARED_UNIFORMS.shadowStrength.value = update.shadowStrength
+  if (update.ambientTint !== undefined) SHARED_UNIFORMS.ambientTint.value.set(update.ambientTint)
+  if (update.rimIntensity !== undefined) SHARED_UNIFORMS.rimIntensity.value = update.rimIntensity
+  if (update.outlineWidth !== undefined) SHARED_UNIFORMS.outlineWidth.value = update.outlineWidth
+}
 
 const BLANK_TEX = new THREE.DataTexture(new Uint8Array([255, 255, 255, 255]), 1, 1)
 BLANK_TEX.needsUpdate = true
@@ -107,8 +146,13 @@ function createToonMaterial({
       shade: { value: shade ? 1 : 0 },
       skinColor: { value: new THREE.Color(skin?.default ?? '#ffffff') },
       skinShadow: { value: new THREE.Color(skin?.shadow1 ?? '#e9b0bd') },
-      lightDir: KEY_LIGHT_DIR,
-      outlineWidth: { value: 0.0016 },
+      lightDir: SHARED_UNIFORMS.lightDir,
+      lightColor: SHARED_UNIFORMS.lightColor,
+      lightIntensity: SHARED_UNIFORMS.lightIntensity,
+      shadowStrength: SHARED_UNIFORMS.shadowStrength,
+      ambientTint: SHARED_UNIFORMS.ambientTint,
+      rimIntensity: SHARED_UNIFORMS.rimIntensity,
+      outlineWidth: SHARED_UNIFORMS.outlineWidth,
     },
     vertexShader: VERTEX_SHADER,
     fragmentShader: FRAGMENT_SHADER,

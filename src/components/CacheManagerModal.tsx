@@ -11,6 +11,7 @@ const KIND_LABELS: Record<CachedItemMeta['kind'], string> = {
   costume: '服装',
   hair: '发型',
   head: '头饰',
+  motion: '动作包',
 }
 
 export interface CacheManagerModalProps {
@@ -33,6 +34,7 @@ interface CharacterCacheGroup {
   costumeCount: number
   hairCount: number
   headCount: number
+  motionCount: number
 }
 
 export function CacheManagerModal({
@@ -95,6 +97,7 @@ export function CacheManagerModal({
           costumeCount: g.items.filter((i) => i.kind === 'costume').length,
           hairCount: g.items.filter((i) => i.kind === 'hair').length,
           headCount: g.items.filter((i) => i.kind === 'head').length,
+          motionCount: g.items.filter((i) => i.kind === 'motion').length,
         }
       })
       .sort((a, b) => a.characterId - b.characterId || a.unit.localeCompare(b.unit))
@@ -172,7 +175,9 @@ export function CacheManagerModal({
                         </div>
                         <div className="cache-char-meta">
                           {serverLabel} · 服装 {group.costumeCount} / 发型 {group.hairCount} / 头饰{' '}
-                          {group.headCount} · {formatBytes(group.uniqueBytes)}
+                          {group.headCount}
+                          {group.motionCount > 0 ? ` / 动作包 ${group.motionCount}` : ''} ·{' '}
+                          {formatBytes(group.uniqueBytes)}
                         </div>
                       </div>
                     </div>
@@ -208,7 +213,7 @@ export function CacheManagerModal({
                                 onClose()
                               }}
                             >
-                              试穿
+                              {item.kind === 'motion' ? '应用动作' : '试穿'}
                             </button>
                             <button
                               type="button"

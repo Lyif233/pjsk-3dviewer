@@ -126,4 +126,45 @@ describe('LocalCacheStore', () => {
       path.join(cacheDir, 'thumbnails', 'icon.webp'),
     )
   })
+
+  it('tracks lightweight motion packages with refCount deduplication and roleBlobs cleanup', async () => {
+    const cacheDir = await makeTempCacheRoot()
+    const store = new LocalCacheStore(cacheDir)
+
+    const motionClipBlob = await store.putBlob(new Uint8Array([10, 20, 30, 40]), 'bin')
+    const roleJsonBlob = await store.putBlob(new TextEncoder().encode('{"role":{}}'), 'json')
+
+    const manifest = await store.readManifest()
+    const newBlobs = new Map([
+      [motionClipBlob.sha256, motionClipBlob],
+      [roleJsonBlob.sha256, roleJsonBlob],
+    ])
+
+    manifest.roleBlobs['jp:1-light_sound'] = roleJsonBlob.sha256
+    store.registerItemInManifest(
+      manifest,
+      {
+        id: 'motion:jp:1-light_sound',
+        kind: 'motion',
+        server: 'jp',
+        characterId: 1,
+        unit: 'light_sound',
+        targetId: 1,
+        label: '星乃一歌 · 动作包',
+        blobs: [roleJsonBlob.sha256, motionClipBlob.sha256],
+        files: [],
+        savedAt: new Date().toISOString(),
+      },
+      newBlobs,
+    )
+    await store.writeManifest(manifest)
+
+    expect(manifest.items['motion:jp:1-light_sound']?.kind).toBe('motion')
+    expect(manifest.blobs[motionClipBlob.sha256]?.refCount).toBe(1)
+
+    const afterRemove = await store.removeItem('motion:jp:1-light_sound')
+    expect(Object.keys(afterRemove.items)).toHaveLength(0)
+    expect(afterRemove.roleBlobs['jp:1-light_sound']).toBeUndefined()
+    expect(existsSync(store.blobAbsolutePath(motionClipBlob.sha256, 'bin'))).toBe(false)
+  })
 })

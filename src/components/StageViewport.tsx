@@ -14,12 +14,20 @@ import {
   ScanFace,
   UserCheck,
 } from 'lucide-react'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { MotionPhase } from '@/lib/stage/motion'
 import {
+  computeSafeFrameRect,
   StageAbortedError,
   StageController,
+  type ActorMetadataSnapshot,
+  type ProjectedJoint,
   type StageShowRequest,
+  type TimelineSnapshot,
 } from '@/lib/stage/StageController'
+import { MAJOR_OVERLAY_JOINTS } from '@/lib/studio/skeleton'
+import type { BoneOverride, StudioBackgroundState, StudioState } from '@/lib/studio/types'
+import { StageTimelineBar } from './StageTimelineBar'
 
 function canCreateWebGLContext(): boolean {
   try {
@@ -31,6 +39,21 @@ function canCreateWebGLContext(): boolean {
   } catch {
     return false
   }
+}
+
+function backgroundStyleForStage(
+  bg: StudioBackgroundState,
+  unitColor: string,
+): React.CSSProperties {
+  const base: Record<string, string> = { '--unit-color': unitColor }
+  if (bg.kind === 'solid') {
+    base.background = bg.colorA
+  } else if (bg.kind === 'linear-gradient') {
+    base.background = `linear-gradient(${bg.angleDeg}deg, ${bg.colorA}, ${bg.colorB})`
+  } else if (bg.kind === 'radial-gradient') {
+    base.background = `radial-gradient(circle at 50% 45%, ${bg.colorA} 0%, ${bg.colorB} 100%)`
+  }
+  return base as React.CSSProperties
 }
 
 export interface StageViewportProps {
@@ -46,6 +69,34 @@ export interface StageViewportProps {
   currentLookProgress: number | null
   canSaveCurrentLook: boolean
   onSaveCurrentLook: () => void
+  // Phase 2 Studio props
+  studioMode: boolean
+  studioState: StudioState
+  selectedBoneName: string | null
+  gizmoMode: 'rotate' | 'translate'
+  onStageControllerChange: (controller: StageController | null) => void
+  capturing: boolean
+  onCaptureScreenshot: () => void
+  onSelectBone: (boneName: string | null) => void
+  onGizmoModeChange: (mode: 'rotate' | 'translate') => void
+  onActorReady: (meta: ActorMetadataSnapshot) => void
+  onBoneTransformStart: (boneName: string) => void
+  onBoneTransformChange: (boneName: string, override: BoneOverride) => void
+  onBoneTransformEnd: (boneName: string) => void
+  onToggleOutlines: () => void
+  onToggleTransparentPng: () => void
+  onPlaybackRateChange: (rate: number) => void
+  onToggleLoopPhase: () => void
+  onCameraFovReset: (fov: number) => void
+}
+
+const DEFAULT_TIMELINE: TimelineSnapshot = {
+  phase: 'intro',
+  time: 0,
+  duration: 1,
+  hasIntro: false,
+  hasLoop: false,
+  playing: true,
 }
 
 export function StageViewport({
@@ -56,15 +107,33 @@ export function StageViewport({
   costumeSubtitle,
   overrideTags,
   notice,
-  screenshotBaseName,
   currentLookCached,
   currentLookProgress,
   canSaveCurrentLook,
   onSaveCurrentLook,
+  studioMode,
+  studioState,
+  selectedBoneName,
+  gizmoMode,
+  onStageControllerChange,
+  capturing,
+  onCaptureScreenshot,
+  onSelectBone,
+  onGizmoModeChange,
+  onActorReady,
+  onBoneTransformStart,
+  onBoneTransformChange,
+  onBoneTransformEnd,
+  onToggleOutlines,
+  onToggleTransparentPng,
+  onPlaybackRateChange,
+  onToggleLoopPhase,
+  onCameraFovReset,
 }: StageViewportProps) {
   const paneRef = useRef<HTMLElement | null>(null)
   const hostRef = useRef<HTMLDivElement | null>(null)
   const stageRef = useRef<StageController | null>(null)
+  const pointerDownPosRef = useRef<{ x: number; y: number } | null>(null)
 
   const [webglUnavailable, setWebglUnavailable] = useState(
     () => typeof document !== 'undefined' && !canCreateWebGLContext(),
@@ -77,13 +146,33 @@ export function StageViewport({
   const [contextLost, setContextLost] = useState(false)
   const [generation, setGeneration] = useState(0)
 
-  const [playing, setPlaying] = useState(true)
-  const [inRestPose, setInRestPose] = useState(false)
+  const [timeline, setTimeline] = useState<TimelineSnapshot>(DEFAULT_TIMELINE)
   const [autoRotate, setAutoRotate] = useState(false)
-  const [outlines, setOutlines] = useState(true)
-  const [transparentPng, setTransparentPng] = useState(true)
-  const [capturing, setCapturing] = useState(false)
   const [isFullscreen, setIsFullscreen] = useState(false)
+  const [showJoints, setShowJoints] = useState(true)
+  const [showGizmo, setShowGizmo] = useState(true)
+  const [projectedJoints, setProjectedJoints] = useState<ProjectedJoint[]>([])
+  const [hostSize, setHostSize] = useState({ width: 0, height: 0 })
+
+  // Keep latest callbacks in refs so StageController doesn't recreate on handler identity changes
+  const callbacksRef = useRef({
+    onActorReady,
+    onBoneTransformStart,
+    onBoneTransformChange,
+    onBoneTransformEnd,
+    onCameraFovReset,
+    onStageControllerChange,
+  })
+  useEffect(() => {
+    callbacksRef.current = {
+      onActorReady,
+      onBoneTransformStart,
+      onBoneTransformChange,
+      onBoneTransformEnd,
+      onCameraFovReset,
+      onStageControllerChange,
+    }
+  })
 
   useEffect(() => {
     const host = hostRef.current
@@ -93,19 +182,34 @@ export function StageViewport({
       controller = new StageController(host, {
         onContextLost: () => setContextLost(true),
         onContextRestored: () => setContextLost(false),
+        onActorReady: (meta) => callbacksRef.current.onActorReady(meta),
+        onBoneTransformStart: (name) => callbacksRef.current.onBoneTransformStart(name),
+        onBoneTransformChange: (name, ov) => callbacksRef.current.onBoneTransformChange(name, ov),
+        onBoneTransformEnd: (name) => callbacksRef.current.onBoneTransformEnd(name),
+        onTimelineUpdate: (snap) => setTimeline(snap),
+        onJointsProjected: (joints) => setProjectedJoints(joints),
+        onCameraFovReset: (fov) => callbacksRef.current.onCameraFovReset(fov),
       })
     } catch {
       queueMicrotask(() => setWebglUnavailable(true))
       return
     }
     stageRef.current = controller
+    callbacksRef.current.onStageControllerChange(controller)
     queueMicrotask(() => {
-      setPlaying(controller.playing)
-      setOutlines(controller.outlines)
       setReady(true)
     })
+
+    const ro = new ResizeObserver(() => {
+      setHostSize({ width: host.clientWidth, height: host.clientHeight })
+    })
+    ro.observe(host)
+    setHostSize({ width: host.clientWidth, height: host.clientHeight })
+
     return () => {
+      ro.disconnect()
       stageRef.current = null
+      callbacksRef.current.onStageControllerChange(null)
       controller.dispose()
     }
   }, [generation, webglUnavailable])
@@ -113,6 +217,28 @@ export function StageViewport({
   useEffect(() => {
     stageRef.current?.setUnitColor(unitColor)
   }, [unitColor, ready, generation])
+
+  useEffect(() => {
+    const stage = stageRef.current
+    if (!stage) return
+    stage.setStudioState(studioState)
+    stage.setCameraFov(studioState.camera.fov, studioState.camera.dollyZoom)
+  }, [studioState, ready, generation])
+
+  useEffect(() => {
+    const stage = stageRef.current
+    if (!stage) return
+    stage.selectBone(selectedBoneName)
+    stage.setGizmoMode(gizmoMode)
+    stage.setGizmoVisible(studioMode && showGizmo)
+  }, [selectedBoneName, gizmoMode, studioMode, showGizmo, ready, generation])
+
+  useEffect(() => {
+    const stage = stageRef.current
+    if (!stage) return
+    const active = studioMode && showJoints
+    stage.setJointOverlayNames(active ? [...MAJOR_OVERLAY_JOINTS] : [])
+  }, [studioMode, showJoints, ready, generation])
 
   useEffect(() => {
     const stage = stageRef.current
@@ -133,8 +259,6 @@ export function StageViewport({
           if (abort.signal.aborted) return
           setProgress(null)
           setShown(true)
-          setPlaying(stage.playing)
-          setInRestPose(stage.motionPhase === 'rest')
         },
         (err: unknown) => {
           if (abort.signal.aborted || err instanceof StageAbortedError) return
@@ -144,7 +268,6 @@ export function StageViewport({
       )
 
     return () => abort.abort()
-    // requestKey uniquely identifies all inputs of `request`
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [requestKey, ready, retryCount, generation])
 
@@ -163,32 +286,22 @@ export function StageViewport({
       stage.pause()
     } else {
       stage.play()
-      setInRestPose(false)
     }
-    setPlaying(stage.playing)
   }, [])
 
   const handleReplay = useCallback(() => {
-    const stage = stageRef.current
-    if (!stage) return
-    stage.replay()
-    setPlaying(true)
-    setInRestPose(false)
+    stageRef.current?.replay()
   }, [])
 
   const handleRestPose = useCallback(() => {
     const stage = stageRef.current
     if (!stage) return
-    if (inRestPose) {
+    if (timeline.phase === 'rest') {
       stage.play()
-      setPlaying(true)
-      setInRestPose(false)
     } else {
       stage.restPose()
-      setPlaying(false)
-      setInRestPose(true)
     }
-  }, [inRestPose])
+  }, [timeline.phase])
 
   const handleToggleRotate = useCallback(() => {
     const stage = stageRef.current
@@ -197,35 +310,21 @@ export function StageViewport({
     setAutoRotate(stage.autoRotate)
   }, [])
 
-  const handleToggleOutlines = useCallback(() => {
-    const stage = stageRef.current
-    if (!stage) return
-    const next = !outlines
-    stage.setOutlines(next)
-    setOutlines(next)
-  }, [outlines])
+  const handleSelectPhase = useCallback((phase: MotionPhase) => {
+    stageRef.current?.scrubTo(phase, 0)
+  }, [])
 
-  const handleScreenshot = useCallback(async () => {
-    const stage = stageRef.current
-    if (!stage || capturing) return
-    setCapturing(true)
-    try {
-      const blob = await stage.captureScreenshot({ scale: 2, transparent: transparentPng })
-      const url = URL.createObjectURL(blob)
-      const a = document.createElement('a')
-      a.href = url
-      const suffix = transparentPng ? '2x-透明' : '2x-舞台'
-      a.download = `${screenshotBaseName || 'pjsk-3d'}-${suffix}.png`
-      document.body.appendChild(a)
-      a.click()
-      a.remove()
-      setTimeout(() => URL.revokeObjectURL(url), 5000)
-    } catch (err) {
-      console.error('Screenshot failed:', err)
-    } finally {
-      setCapturing(false)
-    }
-  }, [capturing, transparentPng, screenshotBaseName])
+  const handleScrub = useCallback(
+    (time: number) => {
+      const targetPhase = timeline.phase === 'rest' ? 'loop' : timeline.phase
+      stageRef.current?.scrubTo(targetPhase, time)
+    },
+    [timeline.phase],
+  )
+
+  const handleStepFrames = useCallback((delta: number) => {
+    stageRef.current?.stepFrames(delta)
+  }, [])
 
   const handleToggleFullscreen = useCallback(async () => {
     const pane = paneRef.current
@@ -241,13 +340,31 @@ export function StageViewport({
     }
   }, [])
 
+  const safeFrame = useMemo(() => {
+    if (
+      hostSize.width <= 0 ||
+      hostSize.height <= 0 ||
+      (studioState.camera.aspectPreset === 'free' && !studioState.camera.showGrid)
+    ) {
+      return null
+    }
+    return computeSafeFrameRect(hostSize.width, hostSize.height, studioState.camera.aspectPreset)
+  }, [hostSize.width, hostSize.height, studioState.camera.aspectPreset, studioState.camera.showGrid])
+
+  const stageStyle = useMemo(
+    () => backgroundStyleForStage(studioState.background, unitColor),
+    [studioState.background, unitColor],
+  )
+
+  const inRestPose = timeline.phase === 'rest'
+
   return (
     <section
       ref={paneRef}
       className="stage-pane"
       id="stage-viewport-section"
       aria-label="3D 角色试衣间舞台"
-      style={{ '--unit-color': unitColor } as React.CSSProperties}
+      style={stageStyle}
     >
       {progress != null && (
         <div className="stage-progress-track" aria-hidden="true">
@@ -271,8 +388,106 @@ export function StageViewport({
           id="stage-canvas-host"
           className="stage-canvas-host"
           tabIndex={0}
+          onPointerDown={(e) => {
+            pointerDownPosRef.current = { x: e.clientX, y: e.clientY }
+          }}
+          onClick={(e) => {
+            if (!studioMode || !selectedBoneName || !pointerDownPosRef.current) return
+            const dx = e.clientX - pointerDownPosRef.current.x
+            const dy = e.clientY - pointerDownPosRef.current.y
+            if (Math.hypot(dx, dy) < 4) {
+              onSelectBone(null)
+            }
+          }}
           onDoubleClick={() => stageRef.current?.viewBody()}
         />
+      )}
+
+      {/* 3D Joint Overlay (Studio Mode only, never rendered into screenshots) */}
+      {studioMode && showJoints && shown && !webglUnavailable && (
+        <div className="stage-joint-overlay" aria-label="3D 骨骼关节交互点">
+          {projectedJoints.map((j) => {
+            if (!j.visible) return null
+            const isSelected = selectedBoneName === j.name
+            const isModified = j.name in studioState.pose.boneOverrides
+            return (
+              <button
+                key={j.name}
+                type="button"
+                className="joint-dot-btn"
+                data-selected={isSelected ? 'true' : undefined}
+                data-modified={isModified ? 'true' : undefined}
+                style={{ left: `${j.x}px`, top: `${j.y}px` }}
+                title={`选中骨骼：${j.name}`}
+                aria-label={`选中骨骼 ${j.name}`}
+                onClick={(e) => {
+                  e.stopPropagation()
+                  onSelectBone(isSelected ? null : j.name)
+                }}
+              />
+            )
+          })}
+        </div>
+      )}
+
+      {/* Safe-Frame & Rule-of-Thirds Overlay (UI only, excluded from screenshots) */}
+      {safeFrame && !webglUnavailable && (
+        <div className="stage-safeframe-overlay" aria-hidden="true">
+          {studioState.camera.aspectPreset !== 'free' && (
+            <>
+              <div
+                className="safeframe-mask"
+                style={{ left: 0, top: 0, width: '100%', height: `${safeFrame.y}px` }}
+              />
+              <div
+                className="safeframe-mask"
+                style={{
+                  left: 0,
+                  top: `${safeFrame.y + safeFrame.height}px`,
+                  width: '100%',
+                  bottom: 0,
+                }}
+              />
+              <div
+                className="safeframe-mask"
+                style={{
+                  left: 0,
+                  top: `${safeFrame.y}px`,
+                  width: `${safeFrame.x}px`,
+                  height: `${safeFrame.height}px`,
+                }}
+              />
+              <div
+                className="safeframe-mask"
+                style={{
+                  left: `${safeFrame.x + safeFrame.width}px`,
+                  top: `${safeFrame.y}px`,
+                  right: 0,
+                  height: `${safeFrame.height}px`,
+                }}
+              />
+            </>
+          )}
+          <div
+            className="safeframe-box"
+            style={{
+              left: `${safeFrame.x}px`,
+              top: `${safeFrame.y}px`,
+              width: `${safeFrame.width}px`,
+              height: `${safeFrame.height}px`,
+            }}
+          >
+            {studioState.camera.showGrid && (
+              <>
+                <span className="grid-line-v" style={{ left: '33.333%' }} />
+                <span className="grid-line-v" style={{ left: '66.666%' }} />
+                <span className="grid-line-h" style={{ top: '33.333%' }} />
+                <span className="grid-line-h" style={{ top: '66.666%' }} />
+                <span className="grid-center-cross" />
+              </>
+            )}
+          </div>
+        </div>
       )}
 
       {!shown && !webglUnavailable && !loadError && (
@@ -308,8 +523,8 @@ export function StageViewport({
             onClick={onSaveCurrentLook}
             title={
               currentLookCached
-                ? '当前整套穿搭（含手动发型/头饰覆盖）已完整保存到本地离线包'
-                : '将当前角色基础包 + 当前服装 + 覆盖发型/头饰一键下载到本地离线包'
+                ? '当前整套穿搭（含手动发型/头饰与借用动作）已完整保存到本地离线包'
+                : '将当前角色基础包 + 当前服装 + 覆盖发型/头饰及借用动作一键下载到本地离线包'
             }
           >
             {currentLookProgress != null ? (
@@ -369,124 +584,152 @@ export function StageViewport({
       </div>
 
       {!webglUnavailable && (
-        <div className="stage-toolbar" id="stage-floating-toolbar" role="toolbar" aria-label="舞台控制栏">
-          <button
-            type="button"
-            id="tool-view-body"
-            className="tool-icon-btn"
-            title="全身视角 (双击画布)"
-            aria-label="全身视角"
-            onClick={() => stageRef.current?.viewBody()}
-          >
-            <UserCheck size={17} />
-          </button>
-          <button
-            type="button"
-            id="tool-view-head"
-            className="tool-icon-btn"
-            title="头部特写"
-            aria-label="头部特写"
-            onClick={() => stageRef.current?.viewHead()}
-          >
-            <ScanFace size={17} />
-          </button>
+        <div className="stage-bottom-dock">
+          {studioMode && shown && (
+            <StageTimelineBar
+              timeline={timeline}
+              playbackRate={studioState.pose.playbackRate}
+              loopCurrentPhase={studioState.pose.loopCurrentPhase}
+              showJoints={showJoints}
+              showGizmo={showGizmo}
+              selectedBoneName={selectedBoneName}
+              gizmoMode={gizmoMode}
+              onTogglePlay={togglePlay}
+              onSelectPhase={handleSelectPhase}
+              onScrub={handleScrub}
+              onStepFrames={handleStepFrames}
+              onPlaybackRateChange={onPlaybackRateChange}
+              onToggleLoopPhase={onToggleLoopPhase}
+              onToggleJoints={() => setShowJoints((v) => !v)}
+              onToggleGizmo={() => setShowGizmo((v) => !v)}
+              onGizmoModeChange={onGizmoModeChange}
+            />
+          )}
 
-          <span className="tool-divider" />
+          <div
+            className="stage-toolbar"
+            id="stage-floating-toolbar"
+            role="toolbar"
+            aria-label="舞台控制栏"
+          >
+            <button
+              type="button"
+              id="tool-view-body"
+              className="tool-icon-btn"
+              title="全身视角 (双击画布)"
+              aria-label="全身视角"
+              onClick={() => stageRef.current?.viewBody()}
+            >
+              <UserCheck size={17} />
+            </button>
+            <button
+              type="button"
+              id="tool-view-head"
+              className="tool-icon-btn"
+              title="头部特写"
+              aria-label="头部特写"
+              onClick={() => stageRef.current?.viewHead()}
+            >
+              <ScanFace size={17} />
+            </button>
 
-          <button
-            type="button"
-            id="tool-play-pause"
-            className="tool-icon-btn"
-            data-primary="true"
-            title={playing ? '暂停动作' : '播放动作'}
-            aria-label={playing ? '暂停动作' : '播放动作'}
-            onClick={togglePlay}
-          >
-            {playing ? <Pause size={16} /> : <Play size={16} />}
-          </button>
-          <button
-            type="button"
-            id="tool-replay"
-            className="tool-icon-btn"
-            title="重播入场动作"
-            aria-label="重播入场动作"
-            onClick={handleReplay}
-          >
-            <RotateCcw size={17} />
-          </button>
-          <button
-            type="button"
-            id="tool-tpose"
-            className="tool-icon-btn"
-            data-active={inRestPose ? 'true' : undefined}
-            title="切换 T-Pose 静止姿态"
-            aria-label="T-Pose 静止姿态"
-            onClick={handleRestPose}
-          >
-            <PersonStanding size={17} />
-          </button>
+            <span className="tool-divider" />
 
-          <span className="tool-divider" />
+            <button
+              type="button"
+              id="tool-play-pause"
+              className="tool-icon-btn"
+              data-primary="true"
+              title={timeline.playing ? '暂停动作 (Space)' : '播放动作 (Space)'}
+              aria-label={timeline.playing ? '暂停动作' : '播放动作'}
+              onClick={togglePlay}
+            >
+              {timeline.playing ? <Pause size={16} /> : <Play size={16} />}
+            </button>
+            <button
+              type="button"
+              id="tool-replay"
+              className="tool-icon-btn"
+              title="重播入场动作"
+              aria-label="重播入场动作"
+              onClick={handleReplay}
+            >
+              <RotateCcw size={17} />
+            </button>
+            <button
+              type="button"
+              id="tool-tpose"
+              className="tool-icon-btn"
+              data-active={inRestPose ? 'true' : undefined}
+              title="切换 T-Pose 静止姿态"
+              aria-label="T-Pose 静止姿态"
+              onClick={handleRestPose}
+            >
+              <PersonStanding size={17} />
+            </button>
 
-          <button
-            type="button"
-            id="tool-autorotate"
-            className="tool-icon-btn"
-            data-active={autoRotate ? 'true' : undefined}
-            title="自动旋转转台"
-            aria-label="自动旋转转台"
-            onClick={handleToggleRotate}
-          >
-            <RotateCw size={17} />
-          </button>
-          <button
-            type="button"
-            id="tool-outlines"
-            className="tool-icon-btn"
-            data-active={outlines ? 'true' : undefined}
-            title={outlines ? '关闭卡通背面描边' : '开启卡通背面描边'}
-            aria-label="描边开关"
-            onClick={handleToggleOutlines}
-          >
-            <PencilLine size={17} />
-          </button>
+            <span className="tool-divider" />
 
-          <span className="tool-divider" />
+            <button
+              type="button"
+              id="tool-autorotate"
+              className="tool-icon-btn"
+              data-active={autoRotate ? 'true' : undefined}
+              title="自动旋转转台"
+              aria-label="自动旋转转台"
+              onClick={handleToggleRotate}
+            >
+              <RotateCw size={17} />
+            </button>
+            <button
+              type="button"
+              id="tool-outlines"
+              className="tool-icon-btn"
+              data-active={studioState.lighting.outlinesVisible ? 'true' : undefined}
+              title={studioState.lighting.outlinesVisible ? '关闭卡通背面描边' : '开启卡通背面描边'}
+              aria-label="描边开关"
+              onClick={onToggleOutlines}
+            >
+              <PencilLine size={17} />
+            </button>
 
-          <button
-            type="button"
-            id="tool-screenshot-btn"
-            className="tool-icon-btn"
-            disabled={!shown || capturing}
-            title="导出 2x 高清 PNG 截图"
-            aria-label="2x 高清截图"
-            onClick={handleScreenshot}
-          >
-            {capturing ? <Loader2 size={16} className="spin-icon" /> : <Camera size={17} />}
-          </button>
-          <button
-            type="button"
-            id="tool-transparent-toggle"
-            className="tool-pill-toggle"
-            data-active={transparentPng ? 'true' : undefined}
-            title="开启后截图自动隐藏舞台底座与背景，输出纯透明底 PNG"
-            onClick={() => setTransparentPng((v) => !v)}
-          >
-            透明底
-          </button>
+            <span className="tool-divider" />
 
-          <span className="tool-divider" />
+            <button
+              type="button"
+              id="tool-screenshot-btn"
+              className="tool-icon-btn"
+              disabled={!shown || capturing}
+              title={`导出 ${studioState.camera.screenshotScale}x 高清 PNG 截图`}
+              aria-label="高清截图"
+              onClick={onCaptureScreenshot}
+            >
+              {capturing ? <Loader2 size={16} className="spin-icon" /> : <Camera size={17} />}
+            </button>
+            <button
+              type="button"
+              id="tool-transparent-toggle"
+              className="tool-pill-toggle"
+              data-active={studioState.camera.transparentPng ? 'true' : undefined}
+              title="开启后截图自动隐藏舞台底座与背景，输出纯透明底 PNG"
+              onClick={onToggleTransparentPng}
+            >
+              透明底
+            </button>
 
-          <button
-            type="button"
-            id="tool-fullscreen-btn"
-            className="tool-icon-btn"
-            title={isFullscreen ? '退出全屏' : '舞台全屏'}
-            aria-label={isFullscreen ? '退出全屏' : '舞台全屏'}
-            onClick={handleToggleFullscreen}
-          >
-            {isFullscreen ? <Minimize2 size={16} /> : <Maximize2 size={16} />}
-          </button>
+            <span className="tool-divider" />
+
+            <button
+              type="button"
+              id="tool-fullscreen-btn"
+              className="tool-icon-btn"
+              title={isFullscreen ? '退出全屏' : '舞台全屏'}
+              aria-label={isFullscreen ? '退出全屏' : '舞台全屏'}
+              onClick={handleToggleFullscreen}
+            >
+              {isFullscreen ? <Minimize2 size={16} /> : <Maximize2 size={16} />}
+            </button>
+          </div>
         </div>
       )}
     </section>

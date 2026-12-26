@@ -1,8 +1,9 @@
-import { Database, Filter, WifiOff } from 'lucide-react'
+import { Clapperboard, Database, Filter, Shirt, WifiOff } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { CacheManagerModal } from '@/components/CacheManagerModal'
 import { CharacterPicker } from '@/components/CharacterPicker'
 import { StageViewport } from '@/components/StageViewport'
+import { StudioPanel } from '@/components/StudioPanel'
 import { WardrobePanel, type WardrobeTab } from '@/components/WardrobePanel'
 import {
   getCharacterName,
@@ -44,7 +45,33 @@ import {
 } from '@/lib/look/look'
 import type { Costume3dSelection } from '@/lib/look/types'
 import { AssetResolver, type RoleRef } from '@/lib/resolver/AssetResolver'
-import type { StageShowRequest } from '@/lib/stage/StageController'
+import type {
+  ActorMetadataSnapshot,
+  StageController,
+  StageShowRequest,
+} from '@/lib/stage/StageController'
+import { StudioHistoryStack, type CreativeSnapshot } from '@/lib/studio/history'
+import { isPhysicsBoneName, stripPhysicsBoneOverrides } from '@/lib/studio/skeleton'
+import {
+  applyStudioPresetToState,
+  buildStudioPresetDocument,
+  createDefaultBackgroundState,
+  createDefaultCameraState,
+  createDefaultExpressionState,
+  createDefaultLightingState,
+  createDefaultPoseState,
+  createDefaultStudioState,
+  hasActiveStudioOverrides,
+  loadSavedStudioPresets,
+  saveSavedStudioPresets,
+  type BoneOverride,
+  type MotionSourceRef,
+  type StoredStudioPresetEntry,
+  type StudioPresetApplyOptions,
+  type StudioPresetDocument,
+  type StudioState,
+  type StudioTab,
+} from '@/lib/studio/types'
 import type {
   CachedItemMeta,
   CacheManifestSnapshot,
@@ -67,6 +94,31 @@ type SaveTargetInput =
   | { kind: 'costume'; costumeNumber: number }
   | { kind: 'hair'; costume3dId: number }
   | { kind: 'head'; headGroupKey: string }
+  | { kind: 'motion'; sourceCharacterId: number; sourceUnit: string }
+
+type RightPanelMode = 'wardrobe' | 'studio'
+
+function creativeSnapshotOf(state: StudioState): CreativeSnapshot {
+  return {
+    expression: state.expression,
+    boneOverrides: state.pose.boneOverrides,
+    physicsFrozen: state.pose.physicsFrozen,
+    frozenSpringBaseline: state.pose.frozenSpringBaseline,
+  }
+}
+
+function applyCreativeSnapshot(state: StudioState, snap: CreativeSnapshot): StudioState {
+  return {
+    ...state,
+    expression: snap.expression,
+    pose: {
+      ...state.pose,
+      boneOverrides: snap.boneOverrides,
+      physicsFrozen: snap.physicsFrozen,
+      frozenSpringBaseline: snap.frozenSpringBaseline,
+    },
+  }
+}
 
 export default function App() {
   const [initialParams] = useState(() =>
@@ -76,6 +128,45 @@ export default function App() {
   const [line, setLine] = useState<AssetLine>('main')
   const [want, setWant] = useState<Partial<Costume3dSelection>>(initialParams)
   const [tab, setTab] = useState<WardrobeTab>('costume')
+
+  // Phase 2 Studio Mode UI & State
+  const [panelMode, setPanelMode] = useState<RightPanelMode>('wardrobe')
+  const [studioTab, setStudioTab] = useState<StudioTab>('expression')
+  const [studioState, setStudioState] = useState<StudioState>(() => createDefaultStudioState())
+  const studioStateRef = useRef(studioState)
+  useEffect(() => {
+    studioStateRef.current = studioState
+  }, [studioState])
+
+  const historyRef = useRef(new StudioHistoryStack(50))
+  const [historyFlags, setHistoryFlags] = useState({ canUndo: false, canRedo: false })
+  const syncHistoryFlags = useCallback(() => {
+    setHistoryFlags({
+      canUndo: historyRef.current.canUndo,
+      canRedo: historyRef.current.canRedo,
+    })
+  }, [])
+  const stageRef = useRef<StageController | null>(null)
+  const handleStageControllerChange = useCallback((ctrl: StageController | null) => {
+    stageRef.current = ctrl
+  }, [])
+
+  const [actorMeta, setActorMeta] = useState<ActorMetadataSnapshot>({
+    expressions: [],
+    physicsBoneGroups: [],
+    availableBones: new Set(),
+  })
+  const [selectedBoneName, setSelectedBoneName] = useState<string | null>(null)
+  const [gizmoMode, setGizmoMode] = useState<'rotate' | 'translate'>('rotate')
+  const [capturing, setCapturing] = useState(false)
+  const [savedPresets, setSavedPresets] = useState<StoredStudioPresetEntry[]>(() =>
+    loadSavedStudioPresets(),
+  )
+
+  // Borrowed cross-character role motions cache: key = `${serverKey}:${cid}-${unit}`
+  const [borrowedMotionsMap, setBorrowedMotionsMap] = useState<
+    Record<string, Record<string, string>>
+  >({})
 
   const [manifest, setManifest] = useState<ExtendedManifest | null>(null)
   const [localApiAvailable, setLocalApiAvailable] = useState(true)
@@ -202,12 +293,12 @@ export default function App() {
   )
   const translations = bootEntry?.key === serverKey ? bootEntry.translations : null
 
-  // Cached character IDs & role stems for current server
+  // Cached character IDs & role stems for current server (wardrobe items only)
   const cachedRoleStems = useMemo(() => {
     const set = new Set<string>()
     if (!manifest) return set
     for (const item of Object.values(manifest.items)) {
-      if (item.server === server && item.kind !== 'role-base') {
+      if (item.server === server && item.kind !== 'role-base' && item.kind !== 'motion') {
         set.add(`${item.characterId}-${item.unit}`)
       }
     }
@@ -218,12 +309,29 @@ export default function App() {
     const set = new Set<number>()
     if (!manifest) return set
     for (const item of Object.values(manifest.items)) {
-      if (item.server === server && item.kind !== 'role-base') {
+      if (item.server === server && item.kind !== 'role-base' && item.kind !== 'motion') {
         set.add(item.characterId)
       }
     }
     return set
   }, [manifest, server])
+
+  // Roles whose motion clips are cached locally (either via role-base or lightweight motion pack)
+  const cachedMotionRoleStems = useMemo(() => {
+    const set = new Set<string>()
+    if (!manifest) return set
+    for (const item of Object.values(manifest.items)) {
+      if (item.server === server && (item.kind === 'role-base' || item.kind === 'motion')) {
+        set.add(`${item.characterId}-${item.unit}`)
+      }
+    }
+    return set
+  }, [manifest, server])
+
+  const availableMotionRoles = useMemo(() => {
+    if (!cachedOnly && !offlineDetected) return allRoles
+    return allRoles.filter((r) => cachedMotionRoleStems.has(`${r.characterId}-${r.unit}`))
+  }, [allRoles, cachedOnly, offlineDetected, cachedMotionRoleStems])
 
   const effectiveRoles = useMemo(() => {
     if (!cachedOnly) return allRoles
@@ -248,6 +356,30 @@ export default function App() {
 
   const activeRoleKey = activeRole ? `${serverKey}:${activeRole.characterId}-${activeRole.unit}` : null
 
+  // Cross-character state retention matrix (Section 2.3):
+  // When switching character/VS unit, strip EX_* physics bone overrides & unfreeze physics,
+  // while retaining humanoid pose, expression, gaze, wind, lighting, background, camera, and borrowed motions.
+  const prevRoleIdentityRef = useRef<string | null>(null)
+  useEffect(() => {
+    if (!activeRole) return
+    const nextIdentity = `${activeRole.characterId}-${activeRole.unit}`
+    if (prevRoleIdentityRef.current && prevRoleIdentityRef.current !== nextIdentity) {
+      queueMicrotask(() => {
+        setStudioState((prev) => ({
+          ...prev,
+          pose: {
+            ...prev.pose,
+            boneOverrides: stripPhysicsBoneOverrides(prev.pose.boneOverrides),
+            physicsFrozen: false,
+            frozenSpringBaseline: {},
+          },
+        }))
+        setSelectedBoneName((prev) => (prev && isPhysicsBoneName(prev) ? null : prev))
+      })
+    }
+    prevRoleIdentityRef.current = nextIdentity
+  }, [activeRole])
+
   // Load role catalog whenever activeRoleKey changes
   useEffect(() => {
     if (!activeRole || !activeRoleKey) return
@@ -264,6 +396,54 @@ export default function App() {
       cancelled = true
     }
   }, [resolver, activeRole, activeRoleKey])
+
+  // Load borrowed motion role catalogs on demand (zero silent disk writes!)
+  const borrowedMotionRefs = useMemo<MotionSourceRef[]>(() => {
+    const refs: MotionSourceRef[] = []
+    const seen = new Set<string>()
+    const add = (src: StudioState['pose']['bodyMotionSource'] | StudioState['pose']['faceMotionSource']) => {
+      if (typeof src !== 'object') return
+      if (activeRole && src.characterId === activeRole.characterId && src.unit === activeRole.unit) {
+        return
+      }
+      const key = `${src.characterId}-${src.unit}`
+      if (!seen.has(key)) {
+        seen.add(key)
+        refs.push(src)
+      }
+    }
+    add(studioState.pose.bodyMotionSource)
+    add(studioState.pose.faceMotionSource)
+    return refs
+  }, [studioState.pose.bodyMotionSource, studioState.pose.faceMotionSource, activeRole])
+
+  useEffect(() => {
+    if (borrowedMotionRefs.length === 0) return
+    let cancelled = false
+    for (const ref of borrowedMotionRefs) {
+      const mapKey = `${serverKey}:${ref.characterId}-${ref.unit}`
+      if (borrowedMotionsMap[mapKey]) continue
+      const roleRef: RoleRef = {
+        characterId: ref.characterId,
+        unit: ref.unit,
+      }
+      resolver
+        .loadRoleCatalog(roleRef)
+        .then((cat) => {
+          if (cancelled) return
+          setBorrowedMotionsMap((prev) => ({
+            ...prev,
+            [mapKey]: cat.role.motions ?? {},
+          }))
+        })
+        .catch((err) => {
+          console.warn('Failed to load borrowed motion catalog:', err)
+        })
+    }
+    return () => {
+      cancelled = true
+    }
+  }, [borrowedMotionRefs, borrowedMotionsMap, serverKey, allRoles, resolver])
 
   const catalog = catalogEntry?.key === activeRoleKey ? catalogEntry.catalog : null
 
@@ -400,6 +580,43 @@ export default function App() {
     saveLastRole(activeRole)
   }, [server, activeRole, activeCostume, activeColorId, manualHairId, manualHeadId])
 
+  // Combine independent body & face motion sources
+  const effectiveMotions = useMemo<Record<string, string>>(() => {
+    const own = catalog?.role.motions ?? {}
+    const resolveSource = (src: MotionSourceRef): Record<string, string> => {
+      if (activeRole && src.characterId === activeRole.characterId && src.unit === activeRole.unit) {
+        return own
+      }
+      return borrowedMotionsMap[`${serverKey}:${src.characterId}-${src.unit}`] ?? own
+    }
+
+    const bodySrc =
+      studioState.pose.bodyMotionSource === 'self'
+        ? own
+        : resolveSource(studioState.pose.bodyMotionSource)
+
+    const faceSrc =
+      studioState.pose.faceMotionSource === 'self'
+        ? own
+        : studioState.pose.faceMotionSource === 'follow-body'
+          ? bodySrc
+          : resolveSource(studioState.pose.faceMotionSource)
+
+    const merged: Record<string, string> = {}
+    if (bodySrc.motion) merged.motion = bodySrc.motion
+    if (bodySrc.motion_loop) merged.motion_loop = bodySrc.motion_loop
+    if (faceSrc.face) merged.face = faceSrc.face
+    if (faceSrc.face_loop) merged.face_loop = faceSrc.face_loop
+    return merged
+  }, [
+    catalog,
+    activeRole,
+    serverKey,
+    borrowedMotionsMap,
+    studioState.pose.bodyMotionSource,
+    studioState.pose.faceMotionSource,
+  ])
+
   // Stage request & deterministic key
   const stageRequestKey = useMemo(() => {
     if (!look || !catalog) return null
@@ -414,9 +631,12 @@ export default function App() {
       look.accessory?.model.asset ?? '',
       look.accessory?.model.colors?.color ?? '',
       look.accessory?.attach ?? '',
-      ...Object.values(catalog.role.motions ?? {}),
+      effectiveMotions.motion ?? '',
+      effectiveMotions.face ?? '',
+      effectiveMotions.motion_loop ?? '',
+      effectiveMotions.face_loop ?? '',
     ].join('|')
-  }, [server, line, look, catalog])
+  }, [server, line, look, catalog, effectiveMotions])
 
   const stageRequest = useMemo<StageShowRequest | null>(() => {
     if (!look || !catalog || !stageRequestKey) return null
@@ -425,7 +645,7 @@ export default function App() {
       body: look.body,
       face: look.face,
       accessory: look.accessory,
-      motions: catalog.role.motions ?? {},
+      motions: effectiveMotions,
       skin: {
         default: catalog.role.skin.default,
         shadow1: catalog.role.skin.shadow1,
@@ -520,6 +740,17 @@ export default function App() {
     [manifest],
   )
 
+  const isMotionRoleCached = useCallback(
+    (ref: MotionSourceRef) => {
+      const stem = `${ref.characterId}-${ref.unit}`
+      return (
+        Boolean(manifest?.items[`motion:${server}:${stem}`]) ||
+        Boolean(manifest?.items[`role-base:${server}:${stem}`])
+      )
+    },
+    [manifest, server],
+  )
+
   const progressOfKey = useCallback(
     (key: string): number | null => {
       for (const job of Object.values(activeJobs)) {
@@ -532,7 +763,13 @@ export default function App() {
     [activeJobs],
   )
 
-  // Current look cache targets & status
+  const motionCacheProgress = useCallback(
+    (ref: MotionSourceRef) =>
+      progressOfKey(`motion:${server}:${ref.characterId}-${ref.unit}`),
+    [progressOfKey, server],
+  )
+
+  // Current look cache targets & status (linked with borrowed external motion packages!)
   const manualHeadGroupKey = useMemo(() => {
     if (!catalog || manualHeadId == null || manualHeadId <= 0) return null
     const headPart = catalog.parts.find(
@@ -555,20 +792,31 @@ export default function App() {
     if (manualHeadGroupKey) {
       list.push({ kind: 'head', headGroupKey: manualHeadGroupKey })
     }
+    for (const ref of borrowedMotionRefs) {
+      list.push({ kind: 'motion', sourceCharacterId: ref.characterId, sourceUnit: ref.unit })
+    }
     return list
-  }, [activeCostume, manualHairId, manualHeadGroupKey, catalog])
+  }, [activeCostume, manualHairId, manualHeadGroupKey, catalog, borrowedMotionRefs])
 
   const currentLookTargetKeys = useMemo(() => {
     if (!rolePrefix) return []
     return currentLookTargets.map((t) => {
       if (t.kind === 'costume') return `costume:${rolePrefix}:${t.costumeNumber}`
       if (t.kind === 'hair') return `hair:${rolePrefix}:${t.costume3dId}`
+      if (t.kind === 'motion') return `motion:${server}:${t.sourceCharacterId}-${t.sourceUnit}`
       return `head:${rolePrefix}:${t.headGroupKey}`
     })
-  }, [rolePrefix, currentLookTargets])
+  }, [rolePrefix, server, currentLookTargets])
 
   const currentLookCached =
-    currentLookTargetKeys.length > 0 && currentLookTargetKeys.every((k) => isCachedKey(k))
+    currentLookTargetKeys.length > 0 &&
+    currentLookTargetKeys.every((k) => {
+      if (k.startsWith('motion:')) {
+        const rest = k.slice('motion:'.length)
+        return isCachedKey(k) || isCachedKey(`role-base:${rest}`)
+      }
+      return isCachedKey(k)
+    })
 
   const currentLookProgress = useMemo(() => {
     for (const k of currentLookTargetKeys) {
@@ -578,64 +826,151 @@ export default function App() {
     return null
   }, [currentLookTargetKeys, progressOfKey])
 
-  // Cache item deletion handlers
-  const handleRemoveCacheItem = useCallback(async (itemId: string) => {
-    const res = await fetch('/api/cache/item', {
-      method: 'DELETE',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ itemId }),
-    })
-    if (res.ok) {
-      setManifest((await res.json()) as ExtendedManifest)
-    }
+  // ---------------------------------------------------------------- Studio Undo / Redo & Actions
+
+  const handleBeginDrag = useCallback(() => {
+    historyRef.current.beginTransaction(creativeSnapshotOf(studioStateRef.current))
   }, [])
 
-  const handleRemoveCharacterCache = useCallback(
-    async (characterId: number, targetServer: string, unit: string) => {
-      const res = await fetch('/api/cache/item', {
-        method: 'DELETE',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ characterId, server: targetServer, unit }),
-      })
-      if (res.ok) {
-        setManifest((await res.json()) as ExtendedManifest)
+  const handleEndDrag = useCallback(() => {
+    if (historyRef.current.commitTransaction(creativeSnapshotOf(studioStateRef.current))) {
+      syncHistoryFlags()
+    }
+  }, [syncHistoryFlags])
+
+  const handleUndo = useCallback(() => {
+    const prev = historyRef.current.undo(creativeSnapshotOf(studioStateRef.current))
+    if (!prev) return
+    setStudioState((cur) => applyCreativeSnapshot(cur, prev))
+    syncHistoryFlags()
+  }, [syncHistoryFlags])
+
+  const handleRedo = useCallback(() => {
+    const next = historyRef.current.redo(creativeSnapshotOf(studioStateRef.current))
+    if (!next) return
+    setStudioState((cur) => applyCreativeSnapshot(cur, next))
+    syncHistoryFlags()
+  }, [syncHistoryFlags])
+
+  // Keyboard shortcuts (Ctrl+Z, Ctrl+Y / Ctrl+Shift+Z, Space)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return
       }
+      const mod = e.ctrlKey || e.metaKey
+      if (mod && e.key.toLowerCase() === 'z' && !e.shiftKey) {
+        e.preventDefault()
+        handleUndo()
+        return
+      }
+      if ((mod && e.key.toLowerCase() === 'y') || (mod && e.shiftKey && e.key.toLowerCase() === 'z')) {
+        e.preventDefault()
+        handleRedo()
+        return
+      }
+      if (e.code === 'Space' && !mod && !e.altKey) {
+        e.preventDefault()
+        const stage = stageRef.current
+        if (!stage) return
+        if (stage.playing) stage.pause()
+        else stage.play()
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [handleUndo, handleRedo])
+
+  const commitDiscreteStudioChange = useCallback(
+    (updater: (prev: StudioState) => StudioState) => {
+      setStudioState((prev) => {
+        const next = updater(prev)
+        if (historyRef.current.recordBefore(creativeSnapshotOf(prev), creativeSnapshotOf(next))) {
+          queueMicrotask(() => syncHistoryFlags())
+        }
+        return next
+      })
     },
-    [],
+    [syncHistoryFlags],
   )
 
-  const handleTryCachedItem = useCallback((item: CachedItemMeta) => {
-    if (COSTUME3D_SERVERS.includes(item.server as Costume3dServer)) {
-      setServer(item.server as Costume3dServer)
-    }
-    if (item.kind === 'costume') {
-      setWant({
-        characterId: item.characterId,
-        unit: item.unit,
-        costumeNumber: item.targetId,
-        colorId: 1,
-        hair: null,
-        head: null,
-      })
-      setTab('costume')
-    } else if (item.kind === 'hair') {
-      setWant((prev) => ({
-        ...prev,
-        characterId: item.characterId,
-        unit: item.unit,
-        hair: item.targetId,
-      }))
-      setTab('hair')
-    } else if (item.kind === 'head') {
-      setWant((prev) => ({
-        ...prev,
-        characterId: item.characterId,
-        unit: item.unit,
-        head: item.targetId,
-      }))
-      setTab('head')
-    }
+  const handleBoneTransformChange = useCallback((boneName: string, override: BoneOverride) => {
+    setStudioState((prev) => ({
+      ...prev,
+      pose: {
+        ...prev.pose,
+        boneOverrides: {
+          ...prev.pose.boneOverrides,
+          [boneName]: override,
+        },
+      },
+    }))
   }, [])
+
+  const handleToggleFreezePhysics = useCallback(() => {
+    commitDiscreteStudioChange((prev) => {
+      if (prev.pose.physicsFrozen) {
+        return {
+          ...prev,
+          pose: {
+            ...prev.pose,
+            physicsFrozen: false,
+            frozenSpringBaseline: {},
+            boneOverrides: stripPhysicsBoneOverrides(prev.pose.boneOverrides),
+          },
+        }
+      }
+      const baseline = stageRef.current?.captureFrozenSpringBaseline() ?? {}
+      return {
+        ...prev,
+        pose: {
+          ...prev.pose,
+          physicsFrozen: true,
+          frozenSpringBaseline: baseline,
+        },
+      }
+    })
+  }, [commitDiscreteStudioChange])
+
+  const handleResetCurrentTab = useCallback(() => {
+    if (studioTab === 'expression') {
+      commitDiscreteStudioChange((prev) => ({
+        ...prev,
+        expression: createDefaultExpressionState(),
+      }))
+    } else if (studioTab === 'pose') {
+      commitDiscreteStudioChange((prev) => ({
+        ...prev,
+        pose: createDefaultPoseState(),
+      }))
+      setSelectedBoneName(null)
+    } else if (studioTab === 'environment') {
+      setStudioState((prev) => ({
+        ...prev,
+        lighting: createDefaultLightingState(),
+        background: createDefaultBackgroundState(),
+      }))
+    } else if (studioTab === 'camera') {
+      setStudioState((prev) => ({
+        ...prev,
+        camera: createDefaultCameraState(),
+      }))
+      stageRef.current?.viewBody()
+    }
+  }, [studioTab, commitDiscreteStudioChange])
+
+  const handleResetAllStudio = useCallback(() => {
+    commitDiscreteStudioChange(() => createDefaultStudioState())
+    setSelectedBoneName(null)
+    stageRef.current?.viewBody()
+  }, [commitDiscreteStudioChange])
 
   // Display strings & metadata
   const availableCharIds = useMemo(
@@ -676,6 +1011,238 @@ export default function App() {
       ? '正在连接数据源…'
       : ''
 
+  const screenshotBaseName = `${charName}-${costumeDisplayName}-${colorDisplayName}`
+
+  const handleCaptureScreenshot = useCallback(async () => {
+    const stage = stageRef.current
+    if (!stage || capturing) return
+    setCapturing(true)
+    try {
+      const { screenshotScale, transparentPng, aspectPreset } = studioStateRef.current.camera
+      const blob = await stage.captureScreenshot({
+        scale: screenshotScale,
+        transparent: transparentPng,
+        aspectPreset,
+        background: studioStateRef.current.background,
+      })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      const aspectTag = aspectPreset === 'free' ? '' : `-${aspectPreset.replace(':', 'x')}`
+      const suffix = `${screenshotScale}x${aspectTag}-${transparentPng ? '透明' : '舞台'}`
+      a.download = `${screenshotBaseName || 'pjsk-3d'}-${suffix}.png`
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+      setTimeout(() => URL.revokeObjectURL(url), 5000)
+    } catch (err) {
+      console.error('Screenshot failed:', err)
+    } finally {
+      setCapturing(false)
+    }
+  }, [capturing, screenshotBaseName])
+
+  // Preset Save / Overwrite / Rename / Delete / Export / Selective Apply
+  const makeCurrentPresetDoc = useCallback(
+    (name: string): StudioPresetDocument => {
+      const cam = stageRef.current?.getCameraPose() ?? {
+        position: [0.85, 1.45, 2.65] as [number, number, number],
+        target: [0, 0.5, 0] as [number, number, number],
+        fov: studioStateRef.current.camera.fov,
+      }
+      const lookHint =
+        activeRole && activeCostume
+          ? {
+              server,
+              characterId: activeRole.characterId,
+              unit: activeRole.unit,
+              costumeNumber: activeCostume.costumeNumber,
+              colorId: activeColorId,
+              hair: manualHairId,
+              head: manualHeadId,
+            }
+          : undefined
+      return buildStudioPresetDocument({
+        name,
+        state: studioStateRef.current,
+        cameraPose: { position: cam.position, target: cam.target },
+        lookHint,
+      })
+    },
+    [server, activeRole, activeCostume, activeColorId, manualHairId, manualHeadId],
+  )
+
+  const handleSavePreset = useCallback(
+    (name: string) => {
+      const entry: StoredStudioPresetEntry = {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        preset: makeCurrentPresetDoc(name),
+      }
+      setSavedPresets((prev) => {
+        const next = [entry, ...prev]
+        saveSavedStudioPresets(next)
+        return next
+      })
+    },
+    [makeCurrentPresetDoc],
+  )
+
+  const handleOverwritePreset = useCallback(
+    (id: string) => {
+      setSavedPresets((prev) => {
+        const next = prev.map((e) =>
+          e.id === id ? { ...e, preset: makeCurrentPresetDoc(e.preset.name) } : e,
+        )
+        saveSavedStudioPresets(next)
+        return next
+      })
+    },
+    [makeCurrentPresetDoc],
+  )
+
+  const handleRenamePreset = useCallback((id: string, name: string) => {
+    setSavedPresets((prev) => {
+      const next = prev.map((e) =>
+        e.id === id ? { ...e, preset: { ...e.preset, name } } : e,
+      )
+      saveSavedStudioPresets(next)
+      return next
+    })
+  }, [])
+
+  const handleDeletePreset = useCallback((id: string) => {
+    setSavedPresets((prev) => {
+      const next = prev.filter((e) => e.id !== id)
+      saveSavedStudioPresets(next)
+      return next
+    })
+  }, [])
+
+  const handleExportPresetJson = useCallback((preset: StudioPresetDocument) => {
+    const blob = new Blob([`${JSON.stringify(preset, null, 2)}\n`], {
+      type: 'application/json',
+    })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    const safeName = preset.name.replace(/[\\/:*?"<>|]/g, '_') || 'studio-preset'
+    a.download = `${safeName}.studio.json`
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+    setTimeout(() => URL.revokeObjectURL(url), 5000)
+  }, [])
+
+  const handleApplyPreset = useCallback(
+    (preset: StudioPresetDocument, options: StudioPresetApplyOptions) => {
+      commitDiscreteStudioChange((prev) => applyStudioPresetToState(prev, preset, options))
+      if (options.pose && stageRef.current) {
+        if (preset.pose.playing) {
+          stageRef.current.scrubTo(preset.pose.motionPhase, preset.pose.motionTime)
+          stageRef.current.play()
+        } else {
+          stageRef.current.scrubTo(preset.pose.motionPhase, preset.pose.motionTime)
+        }
+      }
+      if (options.camera && stageRef.current) {
+        stageRef.current.setCameraPose(
+          preset.camera.position,
+          preset.camera.target,
+          preset.camera.fov,
+        )
+      }
+      if (options.lookHint && preset.lookHint) {
+        const lh = preset.lookHint
+        if (COSTUME3D_SERVERS.includes(lh.server as Costume3dServer)) {
+          setServer(lh.server as Costume3dServer)
+        }
+        setWant({
+          characterId: lh.characterId,
+          unit: lh.unit,
+          costumeNumber: lh.costumeNumber,
+          colorId: lh.colorId,
+          hair: lh.hair,
+          head: lh.head,
+        })
+      }
+    },
+    [commitDiscreteStudioChange],
+  )
+
+  // Cache item deletion handlers
+  const handleRemoveCacheItem = useCallback(async (itemId: string) => {
+    const res = await fetch('/api/cache/item', {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ itemId }),
+    })
+    if (res.ok) {
+      setManifest((await res.json()) as ExtendedManifest)
+    }
+  }, [])
+
+  const handleRemoveCharacterCache = useCallback(
+    async (characterId: number, targetServer: string, unit: string) => {
+      const res = await fetch('/api/cache/item', {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ characterId, server: targetServer, unit }),
+      })
+      if (res.ok) {
+        setManifest((await res.json()) as ExtendedManifest)
+      }
+    },
+    [],
+  )
+
+  const handleTryCachedItem = useCallback((item: CachedItemMeta) => {
+    if (COSTUME3D_SERVERS.includes(item.server as Costume3dServer)) {
+      setServer(item.server as Costume3dServer)
+    }
+    if (item.kind === 'motion') {
+      setStudioState((prev) => ({
+        ...prev,
+        pose: {
+          ...prev.pose,
+          bodyMotionSource: { characterId: item.characterId, unit: item.unit },
+        },
+      }))
+      setPanelMode('studio')
+      setStudioTab('pose')
+      return
+    }
+    if (item.kind === 'costume') {
+      setWant({
+        characterId: item.characterId,
+        unit: item.unit,
+        costumeNumber: item.targetId,
+        colorId: 1,
+        hair: null,
+        head: null,
+      })
+      setTab('costume')
+      setPanelMode('wardrobe')
+    } else if (item.kind === 'hair') {
+      setWant((prev) => ({
+        ...prev,
+        characterId: item.characterId,
+        unit: item.unit,
+        hair: item.targetId,
+      }))
+      setTab('hair')
+      setPanelMode('wardrobe')
+    } else if (item.kind === 'head') {
+      setWant((prev) => ({
+        ...prev,
+        characterId: item.characterId,
+        unit: item.unit,
+        head: item.targetId,
+      }))
+      setTab('head')
+      setPanelMode('wardrobe')
+    }
+  }, [])
+
   const overrideTags = useMemo(() => {
     const tags: string[] = []
     if (look?.fullHead && look.head) {
@@ -697,6 +1264,9 @@ export default function App() {
     if (!manifest) return 0
     return Object.values(manifest.items).filter((i) => i.kind !== 'role-base').length
   }, [manifest])
+
+  const studioActive = useMemo(() => hasActiveStudioOverrides(studioState), [studioState])
+  const { canUndo, canRedo } = historyFlags
 
   return (
     <div className="studio-shell">
@@ -780,15 +1350,152 @@ export default function App() {
           costumeSubtitle={costumeSubtitle}
           overrideTags={overrideTags}
           notice={look?.notice ?? rolesError}
-          screenshotBaseName={`${charName}-${costumeDisplayName}-${colorDisplayName}`}
+          screenshotBaseName={screenshotBaseName}
           currentLookCached={currentLookCached}
           currentLookProgress={currentLookProgress}
           canSaveCurrentLook={localApiAvailable && Boolean(activeRole && activeCostume)}
           onSaveCurrentLook={() => void startCacheSave(currentLookTargets)}
+          studioMode={panelMode === 'studio'}
+          studioState={studioState}
+          selectedBoneName={selectedBoneName}
+          gizmoMode={gizmoMode}
+          onStageControllerChange={handleStageControllerChange}
+          capturing={capturing}
+          onCaptureScreenshot={() => void handleCaptureScreenshot()}
+          onSelectBone={setSelectedBoneName}
+          onGizmoModeChange={setGizmoMode}
+          onActorReady={setActorMeta}
+          onBoneTransformStart={() => handleBeginDrag()}
+          onBoneTransformChange={handleBoneTransformChange}
+          onBoneTransformEnd={() => handleEndDrag()}
+          onToggleOutlines={() =>
+            setStudioState((prev) => ({
+              ...prev,
+              lighting: { ...prev.lighting, outlinesVisible: !prev.lighting.outlinesVisible },
+            }))
+          }
+          onToggleTransparentPng={() =>
+            setStudioState((prev) => ({
+              ...prev,
+              camera: { ...prev.camera, transparentPng: !prev.camera.transparentPng },
+            }))
+          }
+          onPlaybackRateChange={(rate) =>
+            setStudioState((prev) => ({
+              ...prev,
+              pose: { ...prev.pose, playbackRate: rate },
+            }))
+          }
+          onToggleLoopPhase={() =>
+            setStudioState((prev) => ({
+              ...prev,
+              pose: { ...prev.pose, loopCurrentPhase: !prev.pose.loopCurrentPhase },
+            }))
+          }
+          onCameraFovReset={(fov) =>
+            setStudioState((prev) => ({
+              ...prev,
+              camera: { ...prev.camera, fov },
+            }))
+          }
         />
 
-        <aside className="wardrobe-pane" id="wardrobe-panel" aria-label="角色与衣柜选择">
-          {cachedOnly && effectiveRoles.length === 0 && !rolesLoading ? (
+        <aside className="wardrobe-pane" id="wardrobe-panel" aria-label="衣柜与摄影棚控制台">
+          {/* Primary Right-Pane Mode Switcher */}
+          <div className="panel-mode-switcher" role="tablist" aria-label="工作台模式">
+            <button
+              type="button"
+              role="tab"
+              id="mode-tab-wardrobe"
+              aria-selected={panelMode === 'wardrobe'}
+              className="panel-mode-btn"
+              data-active={panelMode === 'wardrobe' ? 'true' : undefined}
+              onClick={() => setPanelMode('wardrobe')}
+            >
+              <Shirt size={15} />
+              衣柜
+            </button>
+            <button
+              type="button"
+              role="tab"
+              id="mode-tab-studio"
+              aria-selected={panelMode === 'studio'}
+              className="panel-mode-btn"
+              data-active={panelMode === 'studio' ? 'true' : undefined}
+              onClick={() => setPanelMode('studio')}
+            >
+              <Clapperboard size={15} />
+              摄影棚
+              {studioActive && (
+                <span className="studio-active-dot" title="摄影棚效果生效中" />
+              )}
+            </button>
+          </div>
+
+          {panelMode === 'studio' ? (
+            <StudioPanel
+              studioTab={studioTab}
+              onStudioTabChange={setStudioTab}
+              studioState={studioState}
+              characterTitle={characterTitle}
+              costumeSubtitle={costumeSubtitle}
+              canUndo={canUndo}
+              canRedo={canRedo}
+              onUndo={handleUndo}
+              onRedo={handleRedo}
+              onResetCurrentTab={handleResetCurrentTab}
+              onResetAll={handleResetAllStudio}
+              onJumpToWardrobe={() => setPanelMode('wardrobe')}
+              expressionDescriptors={actorMeta.expressions}
+              onExpressionChange={(expression) =>
+                setStudioState((prev) => ({ ...prev, expression }))
+              }
+              onExpressionDiscreteChange={(expression) =>
+                commitDiscreteStudioChange((prev) => ({ ...prev, expression }))
+              }
+              onBeginDrag={handleBeginDrag}
+              onEndDrag={handleEndDrag}
+              activeRole={activeRole}
+              availableMotionRoles={availableMotionRoles}
+              physicsBoneGroups={actorMeta.physicsBoneGroups}
+              availableBones={actorMeta.availableBones}
+              selectedBoneName={selectedBoneName}
+              gizmoMode={gizmoMode}
+              localApiAvailable={localApiAvailable}
+              isMotionRoleCached={isMotionRoleCached}
+              motionCacheProgress={motionCacheProgress}
+              onCacheMotionRole={(ref) =>
+                void startCacheSave([
+                  { kind: 'motion', sourceCharacterId: ref.characterId, sourceUnit: ref.unit },
+                ])
+              }
+              onSelectBone={setSelectedBoneName}
+              onGizmoModeChange={setGizmoMode}
+              onPoseChange={(pose) => setStudioState((prev) => ({ ...prev, pose }))}
+              onPoseDiscreteChange={(pose) =>
+                commitDiscreteStudioChange((prev) => ({ ...prev, pose }))
+              }
+              onToggleFreezePhysics={handleToggleFreezePhysics}
+              onLightingChange={(lighting) =>
+                setStudioState((prev) => ({ ...prev, lighting }))
+              }
+              onBackgroundChange={(background) =>
+                setStudioState((prev) => ({ ...prev, background }))
+              }
+              savedPresets={savedPresets}
+              capturing={capturing}
+              onCameraChange={(camera) => setStudioState((prev) => ({ ...prev, camera }))}
+              onViewBody={() => stageRef.current?.viewBody()}
+              onViewHead={() => stageRef.current?.viewHead()}
+              onCaptureScreenshot={() => void handleCaptureScreenshot()}
+              onSavePreset={handleSavePreset}
+              onOverwritePreset={handleOverwritePreset}
+              onRenamePreset={handleRenamePreset}
+              onDeletePreset={handleDeletePreset}
+              onExportPresetJson={handleExportPresetJson}
+              onApplyPreset={handleApplyPreset}
+            />
+          ) : cachedOnly && effectiveRoles.length === 0 && !rolesLoading ? (
             <div className="wardrobe-empty">
               <p>
                 <strong>当前区服尚未缓存任何角色或服装</strong>

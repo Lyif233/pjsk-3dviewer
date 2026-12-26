@@ -405,7 +405,7 @@ function constrainAngle(
     .addScaledVector(normal, along)
 }
 
-function stepBone(bone: SpringBone, manager: SpringManager): void {
+function stepBone(bone: SpringBone, manager: SpringManager, windVector?: THREE.Vector3): void {
   const { node } = bone
   const parent = node.parent
   if (!parent) return
@@ -422,7 +422,10 @@ function stepBone(bone: SpringBone, manager: SpringManager): void {
     .multiplyScalar(bone.stiffness)
     .add(bone.force)
     .add(manager.gravity)
-    .multiplyScalar(0.5 * STEP * STEP)
+  if (windVector) {
+    force.add(windVector)
+  }
+  force.multiplyScalar(0.5 * STEP * STEP)
   const velocity = scratch.velocity.subVectors(bone.tip, bone.previousTip).multiplyScalar(1 - bone.drag)
   bone.previousTip.copy(bone.tip)
   bone.tip.add(force).add(velocity)
@@ -578,6 +581,20 @@ export class Costume3dPhysics {
     return physics
   }
 
+  getSpringBoneNodes(): THREE.Object3D[] {
+    const nodes: THREE.Object3D[] = []
+    const seen = new Set<THREE.Object3D>()
+    for (const manager of this.managers) {
+      for (const bone of manager.bones) {
+        if (!seen.has(bone.node)) {
+          seen.add(bone.node)
+          nodes.push(bone.node)
+        }
+      }
+    }
+    return nodes
+  }
+
   reset(root: THREE.Object3D): void {
     root.updateMatrixWorld(true)
     for (const constraint of this.constraints) constraint.apply()
@@ -591,9 +608,13 @@ export class Costume3dPhysics {
     this.accumulated = 0
   }
 
-  update(root: THREE.Object3D, dt: number): void {
+  applyConstraints(root: THREE.Object3D): void {
     root.updateMatrixWorld(true)
     for (const constraint of this.constraints) constraint.apply()
+  }
+
+  stepSprings(root: THREE.Object3D, dt: number, windVector?: THREE.Vector3): void {
+    root.updateMatrixWorld(true)
     this.accumulated = Math.min(this.accumulated + dt, STEP * MAX_STEPS)
     const steps = Math.floor(this.accumulated / STEP)
     this.accumulated -= steps * STEP
@@ -605,8 +626,27 @@ export class Costume3dPhysics {
     }
     for (let i = 0; i < steps; i++) {
       for (const manager of this.managers) {
-        for (const bone of manager.bones) stepBone(bone, manager)
+        for (const bone of manager.bones) stepBone(bone, manager, windVector)
       }
     }
+  }
+
+  /**
+   * Warm-up settling after timeline scrubbing/jumping: snaps spring bones to the current
+   * rig pose and runs `steps` fixed 1/60s Verlet steps synchronously so hair and skirts
+   * drape smoothly without explosive impulses.
+   */
+  settle(root: THREE.Object3D, steps = 24, windVector?: THREE.Vector3): void {
+    this.reset(root)
+    for (let i = 0; i < steps; i++) {
+      for (const manager of this.managers) {
+        for (const bone of manager.bones) stepBone(bone, manager, windVector)
+      }
+    }
+  }
+
+  update(root: THREE.Object3D, dt: number, windVector?: THREE.Vector3): void {
+    this.applyConstraints(root)
+    this.stepSprings(root, dt, windVector)
   }
 }

@@ -223,7 +223,7 @@ export interface CachedBlobMeta {
 
 export interface CachedItemMeta {
   id: string
-  kind: 'role-base' | 'costume' | 'hair' | 'head'
+  kind: 'role-base' | 'costume' | 'hair' | 'head' | 'motion'
   server: string
   characterId: number
   unit: string

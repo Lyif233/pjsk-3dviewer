@@ -36,6 +36,9 @@ export class CharacterActor {
   readonly motionPlayer = new MotionPlayer()
   readonly physics: Costume3dPhysics | null
   poseOverrideHook: PoseOverrideHook | null = null
+  frozenPhysicsHook: PoseOverrideHook | null = null
+  physicsFrozen = false
+  readonly windVector = new THREE.Vector3()
   private readonly ownedTextures = new Set<THREE.Texture>()
 
   constructor(init: CharacterActorInit) {
@@ -66,12 +69,40 @@ export class CharacterActor {
     this.physics?.reset(this.rootGroup)
   }
 
+  settlePhysics(steps = 24): void {
+    if (this.physicsFrozen) {
+      this.physics?.applyConstraints(this.rootGroup)
+      this.frozenPhysicsHook?.(this)
+      return
+    }
+    this.physics?.settle(this.rootGroup, steps, this.windVector)
+  }
+
+  scrubTo(phase: 'intro' | 'loop' | 'rest', targetTime: number): void {
+    this.motionPlayer.scrubTo(phase, targetTime)
+    this.poseOverrideHook?.(this)
+    this.settlePhysics(24)
+  }
+
+  stepFrames(deltaFrames: number): void {
+    this.motionPlayer.stepFrames(deltaFrames)
+    this.poseOverrideHook?.(this)
+    this.settlePhysics(24)
+  }
+
   tick(dt: number, playing: boolean): void {
     if (playing) {
       this.motionPlayer.tick(dt)
+    } else {
+      this.motionPlayer.applyCurrentSample()
     }
     this.poseOverrideHook?.(this)
-    this.physics?.update(this.rootGroup, dt)
+    this.physics?.applyConstraints(this.rootGroup)
+    if (this.physicsFrozen) {
+      this.frozenPhysicsHook?.(this)
+    } else {
+      this.physics?.stepSprings(this.rootGroup, dt, this.windVector)
+    }
   }
 
   dispose(): void {

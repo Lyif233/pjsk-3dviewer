@@ -1,6 +1,27 @@
 import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
+import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js'
 import type { AssetResolver } from '@/lib/resolver/AssetResolver'
+import {
+  collectExpressionDescriptors,
+  type BlendShapeDescriptor,
+} from '@/lib/studio/blendshapes'
+import {
+  collectPhysicsBoneGroups,
+  isPhysicsBoneName,
+  type BoneTreeGroup,
+} from '@/lib/studio/skeleton'
+import { StudioPoseController } from '@/lib/studio/StudioPoseController'
+import {
+  aspectRatioValue,
+  createDefaultStudioState,
+  DEFAULT_CAMERA_FOV,
+  sphericalToLightDirection,
+  type AspectPreset,
+  type BoneOverride,
+  type StudioBackgroundState,
+  type StudioState,
+} from '@/lib/studio/types'
 import type {
   Costume3dFile,
   Costume3dOptionalTransformDocument,
@@ -19,6 +40,7 @@ import {
   addOutlines,
   dressPart,
   recolorDressedPart,
+  updateToonLightingUniforms,
   type ColorTextures,
   type SkinColors,
 } from './materials'
@@ -34,6 +56,55 @@ const BODY_VIEW = {
 }
 const TEXTURE_CACHE_LIMIT = 160
 const CLIP_NAMES = ['motion', 'face', 'motion_loop', 'face_loop'] as const
+
+export interface SafeFrameRect {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+export function computeSafeFrameRect(
+  viewportWidth: number,
+  viewportHeight: number,
+  preset: AspectPreset,
+): SafeFrameRect {
+  const ratio = aspectRatioValue(preset)
+  if (!ratio || viewportWidth <= 0 || viewportHeight <= 0) {
+    return { x: 0, y: 0, width: viewportWidth, height: viewportHeight }
+  }
+  const viewRatio = viewportWidth / viewportHeight
+  if (viewRatio > ratio) {
+    const height = viewportHeight
+    const width = Math.round(height * ratio)
+    return { x: Math.round((viewportWidth - width) / 2), y: 0, width, height }
+  }
+  const width = viewportWidth
+  const height = Math.round(width / ratio)
+  return { x: 0, y: Math.round((viewportHeight - height) / 2), width, height }
+}
+
+export interface ProjectedJoint {
+  name: string
+  x: number
+  y: number
+  visible: boolean
+}
+
+export interface TimelineSnapshot {
+  phase: MotionPhase
+  time: number
+  duration: number
+  hasIntro: boolean
+  hasLoop: boolean
+  playing: boolean
+}
+
+export interface ActorMetadataSnapshot {
+  expressions: BlendShapeDescriptor[]
+  physicsBoneGroups: BoneTreeGroup[]
+  availableBones: Set<string>
+}
 
 function makeCanvasTexture(
   draw: (ctx: CanvasRenderingContext2D, canvas: HTMLCanvasElement) => void,
@@ -99,6 +170,74 @@ function makePlatformSideTexture(): THREE.CanvasTexture {
   )
 }
 
+function paintExportBackground(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  bg: StudioBackgroundState,
+  unitColorHex: string,
+): void {
+  if (bg.kind === 'solid') {
+    ctx.fillStyle = bg.colorA
+    ctx.fillRect(0, 0, width, height)
+    return
+  }
+
+  if (bg.kind === 'linear-gradient') {
+    const rad = ((bg.angleDeg - 90) * Math.PI) / 180
+    const dx = Math.cos(rad)
+    const dy = Math.sin(rad)
+    const halfDiag = Math.hypot(width, height) * 0.5
+    const cx = width * 0.5
+    const cy = height * 0.5
+    const grad = ctx.createLinearGradient(
+      cx - dx * halfDiag,
+      cy - dy * halfDiag,
+      cx + dx * halfDiag,
+      cy + dy * halfDiag,
+    )
+    grad.addColorStop(0, bg.colorA)
+    grad.addColorStop(1, bg.colorB)
+    ctx.fillStyle = grad
+    ctx.fillRect(0, 0, width, height)
+    return
+  }
+
+  if (bg.kind === 'radial-gradient') {
+    const grad = ctx.createRadialGradient(
+      width * 0.5,
+      height * 0.45,
+      0,
+      width * 0.5,
+      height * 0.5,
+      Math.max(width, height) * 0.72,
+    )
+    grad.addColorStop(0, bg.colorA)
+    grad.addColorStop(1, bg.colorB)
+    ctx.fillStyle = grad
+    ctx.fillRect(0, 0, width, height)
+    return
+  }
+
+  // Default: 'unit-gradient' (Phase 1 style)
+  const grad = ctx.createRadialGradient(
+    width * 0.5,
+    height * 0.38,
+    0,
+    width * 0.5,
+    height * 0.48,
+    Math.max(width, height) * 0.72,
+  )
+  const baseColor = new THREE.Color(unitColorHex)
+  const centerMix = new THREE.Color('#ffffff').lerp(baseColor, 0.24)
+  const midMix = new THREE.Color('#eef3f6').lerp(baseColor, 0.1)
+  grad.addColorStop(0, `#${centerMix.getHexString()}`)
+  grad.addColorStop(0.68, `#${midMix.getHexString()}`)
+  grad.addColorStop(1, '#e4ecee')
+  ctx.fillStyle = grad
+  ctx.fillRect(0, 0, width, height)
+}
+
 export interface StageShowRequest {
   resolver: AssetResolver
   body: Costume3dPartModel
@@ -123,17 +262,33 @@ export interface StageControllerOptions {
   still?: boolean
   onContextLost?: () => void
   onContextRestored?: () => void
+  onBoneTransformStart?: (boneName: string) => void
+  onBoneTransformChange?: (boneName: string, override: BoneOverride) => void
+  onBoneTransformEnd?: (boneName: string) => void
+  onActorReady?: (meta: ActorMetadataSnapshot) => void
+  onTimelineUpdate?: (snapshot: TimelineSnapshot) => void
+  onJointsProjected?: (joints: ProjectedJoint[]) => void
+  onCameraFovReset?: (fov: number) => void
 }
+
+const scratchLightVec = new THREE.Vector3()
+const scratchNormalMat = new THREE.Matrix3()
+const scratchProj = new THREE.Vector3()
 
 export class StageController {
   readonly canvas: HTMLCanvasElement
   private readonly host: HTMLElement
   private readonly renderer: THREE.WebGLRenderer
   private readonly scene = new THREE.Scene()
-  private readonly camera = new THREE.PerspectiveCamera(24, 1, 0.01, 50)
+  private readonly camera = new THREE.PerspectiveCamera(DEFAULT_CAMERA_FOV, 1, 0.01, 50)
   private readonly controls: OrbitControls
+  private readonly transformControls: TransformControls
+  private readonly poseController = new StudioPoseController()
   private readonly platformTop: THREE.MeshBasicMaterial
   private readonly platformSide: THREE.MeshBasicMaterial
+  private readonly platformMesh: THREE.Mesh
+  private readonly groundShadowMesh: THREE.Mesh
+  private readonly feetShadowMesh: THREE.Mesh
   private readonly stageObjects: THREE.Object3D[] = []
   private readonly clock = new THREE.Clock()
   private readonly textures = new Map<string, Promise<THREE.Texture | null>>()
@@ -141,6 +296,7 @@ export class StageController {
   private readonly resizeObserver: ResizeObserver
   private readonly intersectionObserver: IntersectionObserver
   private actor: CharacterActor | null = null
+  private actorMotionsKey = ''
   private unitColorHex = '#33CCBB'
   private onScreen = true
   private disposed = false
@@ -148,6 +304,14 @@ export class StageController {
   private size = { width: 0, height: 0 }
   private contextTimer: ReturnType<typeof setTimeout> | undefined
   private readonly options: StageControllerOptions
+  private studioState: StudioState = createDefaultStudioState()
+  private selectedBoneName: string | null = null
+  private gizmoVisible = true
+  private gizmoMode: 'rotate' | 'translate' = 'rotate'
+  private jointOverlayNames: string[] = []
+  private elapsedWindTime = 0
+  private lastTimelineEmitMs = 0
+  private lastJointEmitMs = 0
   playing: boolean
   outlines = true
 
@@ -171,20 +335,48 @@ export class StageController {
 
     this.controls = new OrbitControls(this.camera, this.canvas)
     this.controls.enableDamping = true
-    this.controls.enablePan = false
-    this.controls.minDistance = 0.3
-    this.controls.maxDistance = 6
+    this.controls.enablePan = true
+    this.controls.screenSpacePanning = true
+    this.controls.minDistance = 0.25
+    this.controls.maxDistance = 6.5
     this.controls.autoRotateSpeed = 1.6
-    this.controls.minPolarAngle = 0.15
-    this.controls.maxPolarAngle = Math.PI / 2 - 0.02
+    this.controls.minPolarAngle = 0.1
+    this.controls.maxPolarAngle = Math.PI - 0.1
+
+    this.transformControls = new TransformControls(this.camera, this.canvas)
+    this.transformControls.setSpace('local')
+    this.transformControls.setMode('rotate')
+    this.transformControls.setSize(0.65)
+    this.transformControls.visible = false
+    this.transformControls.enabled = false
+    this.scene.add(this.transformControls)
+
+    this.transformControls.addEventListener('dragging-changed', (event) => {
+      const dragging = Boolean((event as { value?: unknown }).value)
+      this.controls.enabled = !dragging
+      if (this.selectedBoneName) {
+        if (dragging) {
+          this.options.onBoneTransformStart?.(this.selectedBoneName)
+        } else {
+          this.emitSelectedBoneOverride()
+          this.options.onBoneTransformEnd?.(this.selectedBoneName)
+        }
+      }
+    })
+
+    this.transformControls.addEventListener('objectChange', () => {
+      if (this.transformControls.dragging && this.selectedBoneName) {
+        this.emitSelectedBoneOverride()
+      }
+    })
 
     this.platformTop = new THREE.MeshBasicMaterial({ map: makePlatformTopTexture() })
     this.platformSide = new THREE.MeshBasicMaterial({ map: makePlatformSideTexture() })
-    const platform = new THREE.Mesh(
+    this.platformMesh = new THREE.Mesh(
       new THREE.CylinderGeometry(STAGE_RADIUS, STAGE_RADIUS * 1.015, STAGE_HEIGHT, 128, 1),
       [this.platformSide, this.platformTop, this.platformSide],
     )
-    platform.position.y = STAGE_HEIGHT / 2
+    this.platformMesh.position.y = STAGE_HEIGHT / 2
 
     const shadowMat = (strength: number) =>
       new THREE.MeshBasicMaterial({
@@ -197,20 +389,20 @@ export class StageController {
         depthWrite: false,
       })
 
-    const groundShadow = new THREE.Mesh(
+    this.groundShadowMesh = new THREE.Mesh(
       new THREE.PlaneGeometry(STAGE_RADIUS * 3, STAGE_RADIUS * 3),
       shadowMat(0.28),
     )
-    groundShadow.rotation.x = -Math.PI / 2
-    groundShadow.position.y = 0.0005
+    this.groundShadowMesh.rotation.x = -Math.PI / 2
+    this.groundShadowMesh.position.y = 0.0005
 
-    const feetShadow = new THREE.Mesh(new THREE.PlaneGeometry(0.42, 0.42), shadowMat(0.32))
-    feetShadow.rotation.x = -Math.PI / 2
-    feetShadow.position.y = STAGE_HEIGHT + 0.0005
-    feetShadow.renderOrder = 1
+    this.feetShadowMesh = new THREE.Mesh(new THREE.PlaneGeometry(0.42, 0.42), shadowMat(0.32))
+    this.feetShadowMesh.rotation.x = -Math.PI / 2
+    this.feetShadowMesh.position.y = STAGE_HEIGHT + 0.0005
+    this.feetShadowMesh.renderOrder = 1
 
-    this.stageObjects.push(platform, groundShadow, feetShadow)
-    this.scene.add(platform, groundShadow, feetShadow)
+    this.stageObjects.push(this.platformMesh, this.groundShadowMesh, this.feetShadowMesh)
+    this.scene.add(this.platformMesh, this.groundShadowMesh, this.feetShadowMesh)
     this.setUnitColor(this.unitColorHex)
 
     this.resizeObserver = new ResizeObserver(() => this.resize())
@@ -228,19 +420,134 @@ export class StageController {
 
     this.resize()
     this.viewBody()
+    this.applyLightingUniforms()
     this.updateLoop()
+  }
+
+  private emitSelectedBoneOverride(): void {
+    const boneName = this.selectedBoneName
+    const obj = this.transformControls.object
+    if (!boneName || !obj) return
+    const override: BoneOverride = {
+      quaternion: [obj.quaternion.x, obj.quaternion.y, obj.quaternion.z, obj.quaternion.w],
+    }
+    if (boneName === 'Hip') {
+      override.position = [obj.position.x, obj.position.y, obj.position.z]
+    }
+    this.options.onBoneTransformChange?.(boneName, override)
+  }
+
+  private applyLightingUniforms(): void {
+    const { lighting } = this.studioState
+    const [dx, dy, dz] = sphericalToLightDirection(lighting.azimuthDeg, lighting.elevationDeg)
+    scratchLightVec.set(dx, dy, dz).normalize()
+    if (lighting.space === 'world') {
+      this.camera.updateMatrixWorld()
+      scratchNormalMat.getNormalMatrix(this.camera.matrixWorldInverse)
+      scratchLightVec.applyMatrix3(scratchNormalMat).normalize()
+    }
+    updateToonLightingUniforms({
+      lightDir: scratchLightVec,
+      lightColor: lighting.lightColor,
+      lightIntensity: lighting.lightIntensity,
+      shadowStrength: lighting.shadowStrength,
+      ambientTint: lighting.ambientTint,
+      rimIntensity: lighting.rimIntensity,
+      outlineWidth: lighting.outlineWidth,
+    })
+  }
+
+  private updateActorWind(dt: number): void {
+    if (!this.actor) return
+    const { wind } = this.studioState.pose
+    if (wind.strength <= 0.001) {
+      this.actor.windVector.set(0, 0, 0)
+      return
+    }
+    this.elapsedWindTime += dt
+    const gustFactor = wind.gust
+      ? 0.75 + 0.25 * Math.sin(this.elapsedWindTime * 2.7 + Math.sin(this.elapsedWindTime * 1.1))
+      : 1
+    const rad = (wind.angleDeg * Math.PI) / 180
+    // Tuned acceleration magnitude (m/s^2) suitable for UTJ/Sekai SpringBone Verlet
+    const mag = wind.strength * 14 * gustFactor
+    this.actor.windVector.set(Math.sin(rad) * mag, 0, Math.cos(rad) * mag)
   }
 
   private readonly frame = () => {
     if (this.renderer.getContext().isContextLost()) return
     const dt = Math.min(this.clock.getDelta(), 0.1)
-    this.actor?.tick(dt, this.playing)
     this.controls.update()
+    this.applyLightingUniforms()
+
+    if (this.actor) {
+      this.updateActorWind(dt)
+      // Do not overwrite user's live gizmo drag on the currently dragged bone
+      if (!this.transformControls.dragging) {
+        this.actor.tick(dt, this.playing)
+      } else {
+        this.actor.physics?.applyConstraints(this.actor.rootGroup)
+        if (!this.actor.physicsFrozen) {
+          this.actor.physics?.stepSprings(this.actor.rootGroup, dt, this.actor.windVector)
+        }
+      }
+    }
+
     try {
       this.renderer.render(this.scene, this.camera)
     } catch (error) {
       if (!this.renderer.getContext().isContextLost()) throw error
     }
+
+    const now = performance.now()
+    if (this.actor && this.options.onTimelineUpdate && now - this.lastTimelineEmitMs >= 50) {
+      this.lastTimelineEmitMs = now
+      this.emitTimelineSnapshot()
+    }
+    if (
+      this.actor &&
+      this.jointOverlayNames.length > 0 &&
+      this.options.onJointsProjected &&
+      now - this.lastJointEmitMs >= 32
+    ) {
+      this.lastJointEmitMs = now
+      this.emitProjectedJoints()
+    }
+  }
+
+  private emitTimelineSnapshot(): void {
+    if (!this.actor || !this.options.onTimelineUpdate) return
+    const mp = this.actor.motionPlayer
+    this.options.onTimelineUpdate({
+      phase: mp.phase,
+      time: mp.time,
+      duration: mp.duration,
+      hasIntro: mp.hasIntro,
+      hasLoop: mp.hasLoop,
+      playing: this.playing,
+    })
+  }
+
+  private emitProjectedJoints(): void {
+    if (!this.actor || !this.options.onJointsProjected) return
+    const { width, height } = this.size
+    if (width <= 0 || height <= 0) return
+    this.actor.rootGroup.updateMatrixWorld(true)
+    const joints: ProjectedJoint[] = []
+    for (const name of this.jointOverlayNames) {
+      const node = this.actor.rig.byName.get(name) ?? this.actor.rootGroup.getObjectByName(name)
+      if (!node) continue
+      node.getWorldPosition(scratchProj)
+      scratchProj.project(this.camera)
+      const visible = scratchProj.z >= -1 && scratchProj.z <= 1
+      joints.push({
+        name,
+        x: (scratchProj.x * 0.5 + 0.5) * width,
+        y: (-scratchProj.y * 0.5 + 0.5) * height,
+        visible,
+      })
+    }
+    this.options.onJointsProjected(joints)
   }
 
   private readonly onContextLost = () => {
@@ -273,6 +580,138 @@ export class StageController {
     if (this.drawsFrames) this.frame()
   }
 
+  // ---------------------------------------------------------------- Studio Sync API
+
+  setStudioState(next: StudioState): void {
+    this.studioState = next
+    this.poseController.setState(next)
+
+    this.outlines = next.lighting.outlinesVisible
+    this.actor?.setOutlines(next.lighting.outlinesVisible)
+    this.applyLightingUniforms()
+
+    this.platformMesh.visible = next.background.showPlatform
+    this.groundShadowMesh.visible = next.background.showPlatform
+    this.feetShadowMesh.visible = next.background.showFeetShadow
+
+    if (this.actor) {
+      this.actor.motionPlayer.playbackRate = next.pose.playbackRate
+      this.actor.motionPlayer.loopCurrentPhase = next.pose.loopCurrentPhase
+      this.actor.physicsFrozen = next.pose.physicsFrozen
+    }
+
+    // If physics unfrozen while an EX_* bone was selected, detach gizmo
+    if (!next.pose.physicsFrozen && this.selectedBoneName && isPhysicsBoneName(this.selectedBoneName)) {
+      this.selectBone(null)
+    }
+  }
+
+  captureFrozenSpringBaseline(): Record<string, [number, number, number, number]> {
+    if (!this.actor) return {}
+    return StudioPoseController.captureSpringBaseline(this.actor)
+  }
+
+  setJointOverlayNames(names: string[]): void {
+    this.jointOverlayNames = names
+    if (names.length === 0) {
+      this.options.onJointsProjected?.([])
+    } else {
+      this.emitProjectedJoints()
+    }
+  }
+
+  setGizmoVisible(visible: boolean): void {
+    this.gizmoVisible = visible
+    this.refreshGizmoAttachment()
+  }
+
+  setGizmoMode(mode: 'rotate' | 'translate'): void {
+    const effective = this.selectedBoneName === 'Hip' ? mode : 'rotate'
+    this.gizmoMode = effective
+    this.transformControls.setMode(effective)
+  }
+
+  selectBone(boneName: string | null): void {
+    this.selectedBoneName = boneName
+    if (boneName !== 'Hip' && this.gizmoMode === 'translate') {
+      this.gizmoMode = 'rotate'
+      this.transformControls.setMode('rotate')
+    }
+    this.refreshGizmoAttachment()
+  }
+
+  private refreshGizmoAttachment(): void {
+    if (!this.gizmoVisible || !this.selectedBoneName || !this.actor) {
+      this.transformControls.detach()
+      this.transformControls.visible = false
+      this.transformControls.enabled = false
+      return
+    }
+    if (!this.studioState.pose.physicsFrozen && isPhysicsBoneName(this.selectedBoneName)) {
+      this.transformControls.detach()
+      this.transformControls.visible = false
+      this.transformControls.enabled = false
+      return
+    }
+    const target =
+      this.actor.rig.byName.get(this.selectedBoneName) ??
+      this.actor.rootGroup.getObjectByName(this.selectedBoneName)
+    if (!target) {
+      this.transformControls.detach()
+      this.transformControls.visible = false
+      this.transformControls.enabled = false
+      return
+    }
+    this.transformControls.attach(target)
+    this.transformControls.setMode(this.selectedBoneName === 'Hip' ? this.gizmoMode : 'rotate')
+    this.transformControls.visible = true
+    this.transformControls.enabled = true
+  }
+
+  // ---------------------------------------------------------------- Camera API
+
+  setCameraFov(fov: number, dollyZoom = false): void {
+    const clamped = THREE.MathUtils.clamp(fov, 12, 55)
+    if (Math.abs(this.camera.fov - clamped) < 1e-4) return
+    if (dollyZoom) {
+      const oldHalf = THREE.MathUtils.degToRad(this.camera.fov * 0.5)
+      const newHalf = THREE.MathUtils.degToRad(clamped * 0.5)
+      const ratio = Math.tan(oldHalf) / Math.tan(newHalf)
+      const offset = this.camera.position.clone().sub(this.controls.target)
+      const nextDist = THREE.MathUtils.clamp(
+        offset.length() * ratio,
+        this.controls.minDistance,
+        this.controls.maxDistance,
+      )
+      this.camera.position.copy(this.controls.target).add(offset.setLength(nextDist))
+    }
+    this.camera.fov = clamped
+    this.camera.updateProjectionMatrix()
+    this.controls.update()
+  }
+
+  getCameraPose(): { position: [number, number, number]; target: [number, number, number]; fov: number } {
+    return {
+      position: [this.camera.position.x, this.camera.position.y, this.camera.position.z],
+      target: [this.controls.target.x, this.controls.target.y, this.controls.target.z],
+      fov: this.camera.fov,
+    }
+  }
+
+  setCameraPose(
+    position: [number, number, number],
+    target: [number, number, number],
+    fov?: number,
+  ): void {
+    this.camera.position.set(position[0], position[1], position[2])
+    this.controls.target.set(target[0], target[1], target[2])
+    if (typeof fov === 'number') {
+      this.camera.fov = THREE.MathUtils.clamp(fov, 12, 55)
+      this.camera.updateProjectionMatrix()
+    }
+    this.controls.update()
+  }
+
   setUnitColor(hex: string | null): void {
     this.unitColorHex = hex ?? '#33CCBB'
     const unit = new THREE.Color(this.unitColorHex)
@@ -289,16 +728,22 @@ export class StageController {
   }
 
   viewBody(): void {
+    this.camera.fov = DEFAULT_CAMERA_FOV
+    this.camera.updateProjectionMatrix()
     this.camera.position
       .copy(BODY_VIEW.target)
       .add(BODY_VIEW.from.clone().multiplyScalar(BODY_VIEW.distance))
     this.frameOn(BODY_VIEW.target, BODY_VIEW.distance)
+    this.options.onCameraFovReset?.(DEFAULT_CAMERA_FOV)
   }
 
   viewHead(): void {
+    this.camera.fov = DEFAULT_CAMERA_FOV
+    this.camera.updateProjectionMatrix()
     const head = this.actor?.rootGroup.getObjectByName('Head')
     const target = head ? head.getWorldPosition(new THREE.Vector3()) : new THREE.Vector3(0, 0.85, 0)
     this.frameOn(target.add(new THREE.Vector3(0, 0.06, 0)), 0.72)
+    this.options.onCameraFovReset?.(DEFAULT_CAMERA_FOV)
   }
 
   nudge(radians: number, factor = 1): void {
@@ -330,19 +775,39 @@ export class StageController {
     return this.actor?.motionPlayer.phase ?? 'intro'
   }
 
+  // ---------------------------------------------------------------- Timeline API
+
+  scrubTo(phase: MotionPhase, targetTime: number): void {
+    if (!this.actor) return
+    this.playing = false
+    this.actor.scrubTo(phase, targetTime)
+    this.emitTimelineSnapshot()
+  }
+
+  stepFrames(deltaFrames: number): void {
+    if (!this.actor) return
+    this.playing = false
+    this.actor.stepFrames(deltaFrames)
+    this.emitTimelineSnapshot()
+  }
+
   replay(): void {
     if (!this.actor) return
     this.actor.motionPlayer.reset()
-    this.actor.motionPlayer.tick(0)
-    this.actor.resetPhysics()
+    this.actor.motionPlayer.applyCurrentSample()
+    this.actor.poseOverrideHook?.(this.actor)
+    this.actor.settlePhysics(24)
     this.playing = true
+    this.emitTimelineSnapshot()
   }
 
   restPose(): void {
     if (!this.actor) return
     this.playing = false
     this.actor.motionPlayer.restPose()
-    this.actor.resetPhysics()
+    this.actor.poseOverrideHook?.(this.actor)
+    this.actor.settlePhysics(24)
+    this.emitTimelineSnapshot()
   }
 
   play(): void {
@@ -350,27 +815,53 @@ export class StageController {
       this.actor.motionPlayer.reset()
     }
     this.playing = true
+    this.emitTimelineSnapshot()
   }
 
   pause(): void {
     this.playing = false
+    this.emitTimelineSnapshot()
   }
 
+  // ---------------------------------------------------------------- Screenshot Export
+
   /**
-   * Renders a crisp 2x HD PNG screenshot of the current frame, optionally with a transparent background.
+   * Renders a crisp 1x / 2x / 4x PNG screenshot matching the active safe-frame aspect preset,
+   * excluding gizmo / joint overlay / safe-frame UI.
    */
-  async captureScreenshot(options: { scale?: number; transparent?: boolean } = {}): Promise<Blob> {
+  async captureScreenshot(
+    options: {
+      scale?: number
+      transparent?: boolean
+      aspectPreset?: AspectPreset
+      background?: StudioBackgroundState
+    } = {},
+  ): Promise<Blob> {
     const scale = options.scale ?? 2
     const transparent = options.transparent ?? false
+    const aspectPreset = options.aspectPreset ?? this.studioState.camera.aspectPreset
+    const background = options.background ?? this.studioState.background
+
     const baseWidth = Math.max(1, this.size.width)
     const baseHeight = Math.max(1, this.size.height)
-    const targetWidth = Math.round(baseWidth * scale)
-    const targetHeight = Math.round(baseHeight * scale)
+    const frameRect = computeSafeFrameRect(baseWidth, baseHeight, aspectPreset)
+
+    const maxTexSize = Math.min(this.renderer.capabilities.maxTextureSize || 4096, 8192)
+    let targetWidth = Math.max(1, Math.round(frameRect.width * scale))
+    let targetHeight = Math.max(1, Math.round(frameRect.height * scale))
+    const maxDim = Math.max(targetWidth, targetHeight)
+    if (maxDim > maxTexSize) {
+      const clampScale = maxTexSize / maxDim
+      targetWidth = Math.max(1, Math.round(targetWidth * clampScale))
+      targetHeight = Math.max(1, Math.round(targetHeight * clampScale))
+    }
 
     const prevPixelRatio = this.renderer.getPixelRatio()
     const prevStageVis = this.stageObjects.map((o) => o.visible)
+    const prevGizmoVis = this.transformControls.visible
 
     try {
+      this.transformControls.visible = false
       if (transparent) {
         this.stageObjects.forEach((o) => {
           o.visible = false
@@ -378,8 +869,21 @@ export class StageController {
       }
       this.renderer.setPixelRatio(1)
       this.renderer.setSize(targetWidth, targetHeight, false)
-      this.camera.aspect = targetWidth / targetHeight
+      this.camera.aspect = baseWidth / baseHeight
+      if (aspectPreset !== 'free') {
+        this.camera.setViewOffset(
+          baseWidth,
+          baseHeight,
+          frameRect.x,
+          frameRect.y,
+          frameRect.width,
+          frameRect.height,
+        )
+      } else {
+        this.camera.clearViewOffset()
+      }
       this.camera.updateProjectionMatrix()
+      this.applyLightingUniforms()
       this.renderer.render(this.scene, this.camera)
 
       const outCanvas = document.createElement('canvas')
@@ -389,22 +893,7 @@ export class StageController {
       if (!ctx) throw new Error('2d_canvas_unavailable')
 
       if (!transparent) {
-        const grad = ctx.createRadialGradient(
-          targetWidth * 0.5,
-          targetHeight * 0.38,
-          0,
-          targetWidth * 0.5,
-          targetHeight * 0.48,
-          Math.max(targetWidth, targetHeight) * 0.72,
-        )
-        const baseColor = new THREE.Color(this.unitColorHex)
-        const centerMix = new THREE.Color('#ffffff').lerp(baseColor, 0.24)
-        const midMix = new THREE.Color('#eef3f6').lerp(baseColor, 0.1)
-        grad.addColorStop(0, `#${centerMix.getHexString()}`)
-        grad.addColorStop(0.68, `#${midMix.getHexString()}`)
-        grad.addColorStop(1, '#e4ecee')
-        ctx.fillStyle = grad
-        ctx.fillRect(0, 0, targetWidth, targetHeight)
+        paintExportBackground(ctx, targetWidth, targetHeight, background, this.unitColorHex)
       }
 
       ctx.drawImage(this.canvas, 0, 0, targetWidth, targetHeight)
@@ -416,9 +905,11 @@ export class StageController {
         )
       })
     } finally {
+      this.transformControls.visible = prevGizmoVis
       this.stageObjects.forEach((o, i) => {
         o.visible = prevStageVis[i]
       })
+      this.camera.clearViewOffset()
       this.renderer.setPixelRatio(prevPixelRatio)
       this.renderer.setSize(baseWidth, baseHeight, false)
       this.camera.aspect = baseWidth / baseHeight
@@ -426,6 +917,8 @@ export class StageController {
       this.renderer.render(this.scene, this.camera)
     }
   }
+
+  // ---------------------------------------------------------------- Asset Loading
 
   private loadTexture(file: Costume3dFile, srgb: boolean): Promise<THREE.Texture | null> {
     const key = `${file.sha256}${srgb ? '' : '#linear'}`
@@ -512,26 +1005,51 @@ export class StageController {
     return pending
   }
 
+  private bindActorHooks(actor: CharacterActor): void {
+    actor.poseOverrideHook = (a) => this.poseController.apply(a, this.camera)
+    actor.frozenPhysicsHook = (a) => this.poseController.applyFrozenPhysics(a)
+    actor.motionPlayer.playbackRate = this.studioState.pose.playbackRate
+    actor.motionPlayer.loopCurrentPhase = this.studioState.pose.loopCurrentPhase
+    actor.physicsFrozen = this.studioState.pose.physicsFrozen
+  }
+
+  private emitActorMetadata(actor: CharacterActor): void {
+    if (!this.options.onActorReady) return
+    const expressions = collectExpressionDescriptors(actor.faceMeshes)
+    const physicsBoneGroups = collectPhysicsBoneGroups(actor.rootGroup)
+    const availableBones = new Set<string>(actor.rig.byName.keys())
+    actor.rootGroup.traverse((obj) => {
+      if (!(obj as THREE.Mesh).isMesh && obj.name) {
+        availableBones.add(obj.name)
+      }
+    })
+    this.options.onActorReady({ expressions, physicsBoneGroups, availableBones })
+  }
+
   async show(
     request: StageShowRequest,
     { signal, onProgress }: StageShowOptions = {},
   ): Promise<void> {
     const { resolver, body, face, accessory, motions, skin } = request
-    const geometryKey = [
+    const meshKey = [
       resolver.server,
       body.asset,
       face ?? '',
       accessory?.model.asset ?? '',
       accessory?.attach ?? '',
-      ...CLIP_NAMES.map((name) => motions[name] ?? ''),
     ].join('|')
+    const motionsKey = CLIP_NAMES.map((name) => motions[name] ?? '').join('|')
 
     const textureLoader = (file: Costume3dFile, srgb: boolean) => this.loadTexture(file, srgb)
 
-    // Fast path: color-only change! Hot-swap material textures in place without rebuilding geometry/physics/motion.
-    if (this.actor && this.actor.geometryKey === geometryKey) {
-      onProgress?.(0, 2)
-      await Promise.all([
+    // Fast path 1: same geometry (recolor and/or motion swap only!)
+    if (this.actor && this.actor.geometryKey === meshKey) {
+      const motionsChanged = this.actorMotionsKey !== motionsKey
+      const totalSteps = 2 + (motionsChanged ? 4 : 0)
+      let done = 0
+      onProgress?.(0, totalSteps)
+
+      const colorTasks = Promise.all([
         recolorDressedPart(this.actor.bodyScene, {
           colors: this.buildColorTextures(resolver, body.colors),
           texture: textureLoader,
@@ -542,11 +1060,61 @@ export class StageController {
               texture: textureLoader,
             })
           : Promise.resolve(),
-      ])
+      ]).then(() => {
+        done += 2
+        onProgress?.(done, totalSteps)
+      })
+
+      const clipTasks = motionsChanged
+        ? Promise.all(
+            CLIP_NAMES.map((name) =>
+              (motions[name]
+                ? this.loadParsedClip(resolver, motions[name])
+                : Promise.resolve(null)
+              ).then((c) => {
+                onProgress?.(++done, totalSteps)
+                return c
+              }),
+            ),
+          )
+        : Promise.resolve(null)
+
+      const [, loadedClips] = await Promise.all([colorTasks, clipTasks])
       if (signal?.aborted || this.disposed) {
         throw new StageAbortedError()
       }
-      onProgress?.(2, 2)
+
+      if (motionsChanged && loadedClips) {
+        const [motion, motionFace, motionLoop, motionLoopFace] = loadedClips
+        const { rig, faceMeshes } = this.actor
+        const makePair = (
+          bodyClip: ParsedClip | null,
+          faceClip: ParsedClip | null,
+        ): ClipPair | null =>
+          bodyClip || faceClip
+            ? {
+                body: bodyClip && bindClip(bodyClip, rig, faceMeshes),
+                face: faceClip && bindClip(faceClip, rig, faceMeshes),
+              }
+            : null
+        this.actor.motionPlayer.attach(
+          rig,
+          faceMeshes,
+          makePair(motion, motionFace),
+          makePair(motionLoop, motionLoopFace),
+        )
+        this.actorMotionsKey = motionsKey
+        if (this.playing) {
+          this.actor.motionPlayer.reset()
+          this.actor.motionPlayer.applyCurrentSample()
+        } else {
+          this.actor.motionPlayer.loopStart()
+        }
+        this.actor.poseOverrideHook?.(this.actor)
+        this.actor.settlePhysics(24)
+        this.emitTimelineSnapshot()
+      }
+
       void this.trimTextures(this.actor.rootGroup)
       return
     }
@@ -711,7 +1279,7 @@ export class StageController {
         : null
 
     const nextActor = new CharacterActor({
-      geometryKey,
+      geometryKey: meshKey,
       rootGroup,
       bodyRoot,
       bodyScene: bodyPart.model.scene,
@@ -723,22 +1291,30 @@ export class StageController {
       loopClips: makePair(motionLoop, motionLoopFace),
     })
     nextActor.setOutlines(this.outlines)
+    this.bindActorHooks(nextActor)
 
-    // Atomic single-frame swap: dispose old actor and mount new actor on the same synchronous tick
+    // Atomic single-frame swap: detach gizmo, dispose old actor, mount new actor
+    this.transformControls.detach()
     if (this.actor) {
       this.scene.remove(this.actor.rootGroup)
       this.actor.dispose()
     }
     this.scene.add(nextActor.rootGroup)
     this.actor = nextActor
+    this.actorMotionsKey = motionsKey
 
     if (this.playing) {
       nextActor.motionPlayer.reset()
-      nextActor.motionPlayer.tick(0)
+      nextActor.motionPlayer.applyCurrentSample()
     } else {
       nextActor.motionPlayer.loopStart()
     }
-    nextActor.resetPhysics()
+    nextActor.poseOverrideHook?.(nextActor)
+    nextActor.settlePhysics(24)
+
+    this.refreshGizmoAttachment()
+    this.emitActorMetadata(nextActor)
+    this.emitTimelineSnapshot()
     void this.trimTextures(nextActor.rootGroup)
   }
 
@@ -751,6 +1327,8 @@ export class StageController {
     this.canvas.removeEventListener('webglcontextrestored', this.onContextRestored)
     this.resizeObserver.disconnect()
     this.intersectionObserver.disconnect()
+    this.transformControls.detach()
+    this.transformControls.dispose()
     this.controls.dispose()
     if (this.actor) {
       this.actor.dispose()

@@ -301,6 +301,8 @@ export class MotionPlayer {
   faceMeshes: THREE.Mesh[] = []
   time = 0
   phase: MotionPhase = 'intro'
+  playbackRate = 1
+  loopCurrentPhase = false
 
   attach(
     rig: Rig | null,
@@ -318,6 +320,25 @@ export class MotionPlayer {
     return Boolean(this.rig && (this.intro || this.loop))
   }
 
+  get hasIntro(): boolean {
+    return Boolean(this.intro && (this.intro.body || this.intro.face))
+  }
+
+  get hasLoop(): boolean {
+    return Boolean(this.loop && (this.loop.body || this.loop.face))
+  }
+
+  durationOf(phase: MotionPhase): number {
+    if (phase === 'rest') return 0
+    const clips = phase === 'intro' ? this.intro : this.loop
+    if (!clips) return 0
+    return Math.max(clips.body?.clip.stop ?? 0, clips.face?.clip.stop ?? 0)
+  }
+
+  get duration(): number {
+    return this.durationOf(this.phase)
+  }
+
   reset(): void {
     this.time = 0
     this.phase = this.intro ? 'intro' : 'loop'
@@ -326,10 +347,10 @@ export class MotionPlayer {
   loopStart(): void {
     this.time = 0
     this.phase = this.loop ? 'loop' : 'intro'
-    this.tick(0)
+    this.applyCurrentSample()
   }
 
-  restPose(): void {
+  applyRestTransforms(): void {
     if (!this.rig) return
     for (const [node, rest] of this.rig.rest) {
       node.position.set(-rest.position[0], rest.position[1], rest.position[2])
@@ -346,18 +367,70 @@ export class MotionPlayer {
         mesh.morphTargetInfluences![i] = (mesh.userData.weights as number[] | undefined)?.[i] ?? 0
       })
     }
+  }
+
+  restPose(): void {
+    this.applyRestTransforms()
     this.phase = 'rest'
+    this.time = 0
+  }
+
+  applyCurrentSample(): void {
+    if (!this.rig) return
+    if (this.phase === 'rest') {
+      this.applyRestTransforms()
+      return
+    }
+    const clips = this.phase === 'intro' ? this.intro : this.loop
+    if (!clips) return
+    if (clips.body) {
+      const bodyT = Math.min(this.time, clips.body.clip.stop)
+      applyBoundClip(clips.body, bodyT + clips.body.clip.start)
+    }
+    if (clips.face) {
+      const faceT = Math.min(this.time, clips.face.clip.stop)
+      applyBoundClip(clips.face, faceT + clips.face.clip.start)
+    }
+  }
+
+  scrubTo(phase: MotionPhase, targetTime: number): void {
+    if (phase === 'rest') {
+      this.restPose()
+      return
+    }
+    const resolvedPhase: MotionPhase =
+      phase === 'intro' && !this.hasIntro && this.hasLoop
+        ? 'loop'
+        : phase === 'loop' && !this.hasLoop && this.hasIntro
+          ? 'intro'
+          : phase
+    this.phase = resolvedPhase
+    const maxT = this.durationOf(resolvedPhase)
+    this.time = maxT > 0 ? THREE.MathUtils.clamp(targetTime, 0, maxT) : 0
+    this.applyCurrentSample()
+  }
+
+  stepFrames(deltaFrames: number, fps = 60): void {
+    const targetPhase: MotionPhase =
+      this.phase === 'rest' ? (this.hasLoop ? 'loop' : 'intro') : this.phase
+    const maxT = this.durationOf(targetPhase)
+    const nextTime = maxT > 0 ? THREE.MathUtils.clamp(this.time + deltaFrames / fps, 0, maxT) : 0
+    this.scrubTo(targetPhase, nextTime)
   }
 
   tick(dt: number): void {
-    if (!this.rig || this.phase === 'rest') return
+    if (!this.rig) return
+    if (this.phase === 'rest') {
+      this.applyRestTransforms()
+      return
+    }
     const clips = this.phase === 'intro' ? this.intro : this.loop
     if (!clips) return
 
-    this.time += dt
-    const stop = clips.body?.clip.stop || clips.face?.clip.stop || 1
+    this.time += dt * this.playbackRate
+    const stop = this.durationOf(this.phase) || 1
     if (this.time >= stop) {
-      if (this.phase === 'intro' && this.loop) {
+      if (this.phase === 'intro' && this.loop && !this.loopCurrentPhase) {
         this.phase = 'loop'
         this.time -= stop
         this.tick(0)
@@ -366,7 +439,6 @@ export class MotionPlayer {
       this.time %= stop
     }
 
-    if (clips.body) applyBoundClip(clips.body, this.time + clips.body.clip.start)
-    if (clips.face) applyBoundClip(clips.face, this.time + clips.face.clip.start)
+    this.applyCurrentSample()
   }
 }

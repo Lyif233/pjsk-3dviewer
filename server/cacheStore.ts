@@ -274,14 +274,20 @@ export class LocalCacheStore {
 
     delete manifest.items[itemId]
 
-    // Clean roleBlobs entry if a role-base item was deleted
-    if (item.kind === 'role-base') {
-      delete manifest.roleBlobs[`${item.server}:${item.characterId}-${item.unit}`]
+    // Clean roleBlobs entry if neither role-base nor motion package remains for this role
+    if (item.kind === 'role-base' || item.kind === 'motion') {
+      const roleKey = `${item.server}:${item.characterId}-${item.unit}`
+      const hasRoleCatalogOwner =
+        Boolean(manifest.items[`role-base:${roleKey}`]) ||
+        Boolean(manifest.items[`motion:${roleKey}`])
+      if (!hasRoleCatalogOwner) {
+        delete manifest.roleBlobs[roleKey]
+      }
     }
   }
 
   /**
-   * Removes a single item (and auto-cleans its role-base if no user items remain for that role).
+   * Removes a single item (and auto-cleans its role-base if no wardrobe items remain for that role).
    */
   async removeItem(itemId: string): Promise<CacheManifestSnapshot> {
     return this.withLock(async () => {
@@ -291,11 +297,12 @@ export class LocalCacheStore {
 
       await this.deleteSingleItemFromManifest(manifest, itemId)
 
-      // Auto-remove role-base when the last non-base item for `(server, characterId, unit)` is removed
-      if (target.kind !== 'role-base') {
+      // Auto-remove role-base when the last wardrobe item (costume/hair/head) for `(server, characterId, unit)` is removed
+      if (target.kind !== 'role-base' && target.kind !== 'motion') {
         const hasRemainingForRole = Object.values(manifest.items).some(
           (other) =>
             other.kind !== 'role-base' &&
+            other.kind !== 'motion' &&
             other.server === target.server &&
             other.characterId === target.characterId &&
             other.unit === target.unit,

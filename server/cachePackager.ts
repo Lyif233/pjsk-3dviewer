@@ -28,6 +28,7 @@ export type CacheSaveTarget =
   | { kind: 'costume'; costumeNumber: number }
   | { kind: 'hair'; costume3dId: number }
   | { kind: 'head'; headGroupKey: string }
+  | { kind: 'motion'; sourceCharacterId: number; sourceUnit: string }
 
 export interface CacheSaveRequest {
   server: Costume3dServer
@@ -65,7 +66,7 @@ interface ThumbDownloadSpec {
 
 interface PendingPackage {
   id: string
-  kind: 'role-base' | 'costume' | 'hair' | 'head'
+  kind: 'role-base' | 'costume' | 'hair' | 'head' | 'motion'
   server: string
   characterId: number
   unit: string
@@ -136,6 +137,7 @@ export function buildTargetTrackingKeys(
   return targets.map((t) => {
     if (t.kind === 'costume') return `costume:${prefix}:${t.costumeNumber}`
     if (t.kind === 'hair') return `hair:${prefix}:${t.costume3dId}`
+    if (t.kind === 'motion') return `motion:${server}:${t.sourceCharacterId}-${t.sourceUnit}`
     return `head:${prefix}:${t.headGroupKey}`
   })
 }
@@ -186,11 +188,25 @@ export async function executeCacheSave(options: {
   ])
 
   const rootUrl = `${assetDomain}/${server}@${roleListing.published_version}/`
+  const hasWardrobeTargets = targets.some((t) => t.kind !== 'motion')
 
-  // Fetch raw role catalog bytes so we compute & store its exact sha256 blob
-  const roleJsonBytes = await fetchBytesStrict(`${rootUrl}${roleAssetName}.json`)
-  const roleCatalog = JSON.parse(new TextDecoder().decode(roleJsonBytes)) as Costume3dCatalog
-  const roleBlobMeta = await store.putBlob(roleJsonBytes, 'json')
+  // Only fetch & store the current character's role catalog when wardrobe targets are present
+  let roleCatalog: Costume3dCatalog | null = null
+  let roleBlobMeta: CachedBlobMeta | null = null
+  const roleBlobsToWrite = new Map<string, string>()
+  const newBlobsMeta = new Map<string, Omit<CachedBlobMeta, 'refCount'>>()
+
+  if (hasWardrobeTargets) {
+    const roleJsonBytes = await fetchBytesStrict(`${rootUrl}${roleAssetName}.json`)
+    roleCatalog = JSON.parse(new TextDecoder().decode(roleJsonBytes)) as Costume3dCatalog
+    roleBlobMeta = await store.putBlob(roleJsonBytes, 'json')
+    roleBlobsToWrite.set(`${server}:${roleStem}`, roleBlobMeta.sha256)
+    newBlobsMeta.set(roleBlobMeta.sha256, {
+      sha256: roleBlobMeta.sha256,
+      ext: roleBlobMeta.ext,
+      bytes: roleBlobMeta.bytes,
+    })
+  }
 
   const assetDocMemo = new Map<string, Promise<Costume3dAssetDocument>>()
   const dirFilesMemo = new Map<string, Promise<string[]>>()
@@ -220,12 +236,6 @@ export async function executeCacheSave(options: {
   const assetDocsToWrite = new Map<string, Costume3dAssetDocument>()
   const blobDownloads = new Map<string, BlobDownloadSpec>()
   const thumbDownloads = new Map<string, ThumbDownloadSpec>()
-  const newBlobsMeta = new Map<string, Omit<CachedBlobMeta, 'refCount'>>([
-    [
-      roleBlobMeta.sha256,
-      { sha256: roleBlobMeta.sha256, ext: roleBlobMeta.ext, bytes: roleBlobMeta.bytes },
-    ],
-  ])
   const masterEntriesToMerge = new Map<number, ICostumeInfo>()
   const translationsSubset: CostumeTranslations = { name: {}, colorName: {}, designer: {} }
   const packages: PendingPackage[] = []
@@ -330,9 +340,9 @@ export async function executeCacheSave(options: {
     }
   }
 
-  // 2A. Auto-prerequisite: Role Base Package
+  // 2A. Auto-prerequisite: Role Base Package (only for wardrobe items, never for standalone motion packs)
   const roleBaseId = `role-base:${server}:${roleStem}`
-  if (!initialManifest.items[roleBaseId]) {
+  if (hasWardrobeTargets && roleCatalog && roleBlobMeta && !initialManifest.items[roleBaseId]) {
     const charName = CHARACTERS[characterId]?.name ?? `角色 #${characterId}`
     const basePkg: PendingPackage = {
       id: roleBaseId,
@@ -388,6 +398,53 @@ export async function executeCacheSave(options: {
 
   // 2B. User-selected packages
   for (const target of targets) {
+    if (target.kind === 'motion') {
+      const srcCid = target.sourceCharacterId
+      const srcUnit = target.sourceUnit
+      const srcStem = `${srcCid}-${srcUnit}`
+      const srcAssetName = `costume/role/${srcStem}`
+      const srcCharName = CHARACTERS[srcCid]?.name ?? `角色 #${srcCid}`
+      const pkgId = `motion:${server}:${srcStem}`
+
+      const srcRoleBytes = await fetchBytesStrict(`${rootUrl}${srcAssetName}.json`)
+      const srcCatalog = JSON.parse(new TextDecoder().decode(srcRoleBytes)) as Costume3dCatalog
+      const srcRoleBlob = await store.putBlob(srcRoleBytes, 'json')
+      roleBlobsToWrite.set(`${server}:${srcStem}`, srcRoleBlob.sha256)
+      newBlobsMeta.set(srcRoleBlob.sha256, {
+        sha256: srcRoleBlob.sha256,
+        ext: srcRoleBlob.ext,
+        bytes: srcRoleBlob.bytes,
+      })
+
+      const pkg: PendingPackage = {
+        id: pkgId,
+        kind: 'motion',
+        server,
+        characterId: srcCid,
+        unit: srcUnit,
+        targetId: srcCid,
+        targetKey: pkgId,
+        label: `${srcCharName} · 动作包`,
+        blobs: new Set([srcRoleBlob.sha256]),
+        files: new Set(),
+      }
+
+      // Also save role .asset.json if available for offline lookup
+      await enqueueAssetAndMembers(pkg, srcAssetName, `${srcCharName} 角色目录`).catch(
+        () => undefined,
+      )
+
+      const motionAssets = Object.values(srcCatalog.role.motions ?? {})
+      await Promise.all(
+        motionAssets.map((m) => enqueueAssetAndMembers(pkg, m, `${srcCharName} 动作曲线`)),
+      )
+
+      packages.push(pkg)
+      continue
+    }
+
+    if (!roleCatalog) continue
+
     if (target.kind === 'costume') {
       const { costumeNumber } = target
       const pkgId = `costume:${server}:${roleStem}:${costumeNumber}`
@@ -653,7 +710,9 @@ export async function executeCacheSave(options: {
       manifest.assets[`${server}:${assetName}`] = rel
     }
 
-    manifest.roleBlobs[`${server}:${roleStem}`] = roleBlobMeta.sha256
+    for (const [roleKey, sha] of roleBlobsToWrite) {
+      manifest.roleBlobs[roleKey] = sha
+    }
 
     for (const [thumbKey, rel] of savedThumbs) {
       manifest.thumbnails[thumbKey] = rel
