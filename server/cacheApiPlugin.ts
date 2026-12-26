@@ -1,8 +1,15 @@
+import { randomUUID } from 'node:crypto'
 import { createReadStream, existsSync } from 'node:fs'
 import { stat } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import path from 'node:path'
 import type { Plugin } from 'vite'
+import {
+  buildTargetTrackingKeys,
+  executeCacheSave,
+  type CacheJobProgress,
+  type CacheSaveRequest,
+} from './cachePackager.ts'
 import { isValidSha256, LocalCacheStore } from './cacheStore.ts'
 
 const MIME_BY_EXT: Record<string, string> = {
@@ -31,6 +38,7 @@ async function readJsonBody(req: IncomingMessage): Promise<unknown> {
 
 export function createCacheApiMiddleware(cacheDir: string) {
   const store = new LocalCacheStore(cacheDir)
+  const jobs = new Map<string, CacheJobProgress>()
 
   return async (req: IncomingMessage, res: ServerResponse, next: () => void) => {
     const rawUrl = req.url
@@ -54,7 +62,98 @@ export function createCacheApiMiddleware(cacheDir: string) {
 
       if (req.method === 'GET' && pathname === '/api/cache/manifest') {
         const manifest = await store.readManifest()
-        sendJson(res, 200, manifest)
+        sendJson(res, 200, { ...manifest, cacheDir: store.rootDir })
+        return
+      }
+
+      if (req.method === 'POST' && pathname === '/api/cache/save') {
+        const body = (await readJsonBody(req)) as Partial<CacheSaveRequest>
+        if (
+          !body.server ||
+          typeof body.characterId !== 'number' ||
+          typeof body.unit !== 'string' ||
+          !Array.isArray(body.targets) ||
+          body.targets.length === 0
+        ) {
+          sendJson(res, 400, { error: 'invalid_save_request' })
+          return
+        }
+
+        const saveReq = body as CacheSaveRequest
+        const jobId = randomUUID()
+        const targetKeys = buildTargetTrackingKeys(
+          saveReq.server,
+          saveReq.characterId,
+          saveReq.unit,
+          saveReq.targets,
+        )
+
+        const initialJob: CacheJobProgress = {
+          jobId,
+          status: 'running',
+          completedFiles: 0,
+          totalFiles: 1,
+          downloadedBytes: 0,
+          currentLabel: '准备离线打包…',
+          targetKeys,
+        }
+        jobs.set(jobId, initialJob)
+
+        const waitSync = url.searchParams.get('wait') === '1'
+        const runPromise = executeCacheSave({
+          store,
+          request: saveReq,
+          onProgress: (progress) => {
+            jobs.set(jobId, {
+              ...progress,
+              jobId,
+              targetKeys,
+            })
+          },
+        })
+          .then((manifest) => {
+            const current = jobs.get(jobId) ?? initialJob
+            const doneState: CacheJobProgress = {
+              ...current,
+              status: 'done',
+              completedFiles: current.totalFiles,
+              currentLabel: '离线缓存已完成',
+              manifest,
+            }
+            jobs.set(jobId, doneState)
+            setTimeout(() => jobs.delete(jobId), 5 * 60 * 1000).unref?.()
+            return doneState
+          })
+          .catch((err: unknown) => {
+            const current = jobs.get(jobId) ?? initialJob
+            const errState: CacheJobProgress = {
+              ...current,
+              status: 'error',
+              error: err instanceof Error ? err.message : String(err),
+            }
+            jobs.set(jobId, errState)
+            setTimeout(() => jobs.delete(jobId), 5 * 60 * 1000).unref?.()
+            return errState
+          })
+
+        if (waitSync) {
+          const finalState = await runPromise
+          sendJson(res, finalState.status === 'error' ? 500 : 200, finalState)
+          return
+        }
+
+        sendJson(res, 202, initialJob)
+        return
+      }
+
+      if (req.method === 'GET' && pathname.startsWith('/api/cache/job/')) {
+        const jobId = pathname.slice('/api/cache/job/'.length).trim()
+        const job = jobs.get(jobId)
+        if (!job) {
+          sendJson(res, 404, { error: 'job_not_found' })
+          return
+        }
+        sendJson(res, 200, job)
         return
       }
 
@@ -106,13 +205,27 @@ export function createCacheApiMiddleware(cacheDir: string) {
       }
 
       if (req.method === 'DELETE' && pathname === '/api/cache/item') {
-        const body = (await readJsonBody(req)) as { itemId?: string }
-        if (!body.itemId || typeof body.itemId !== 'string') {
-          sendJson(res, 400, { error: 'missing_item_id' })
+        const body = (await readJsonBody(req)) as {
+          itemId?: string
+          characterId?: number
+          server?: string
+          unit?: string
+        }
+        if (typeof body.itemId === 'string' && body.itemId.length > 0) {
+          const manifest = await store.removeItem(body.itemId)
+          sendJson(res, 200, { ...manifest, cacheDir: store.rootDir })
           return
         }
-        const manifest = await store.removeItem(body.itemId)
-        sendJson(res, 200, manifest)
+        if (typeof body.characterId === 'number') {
+          const manifest = await store.removeCharacterItems({
+            characterId: body.characterId,
+            server: body.server,
+            unit: body.unit,
+          })
+          sendJson(res, 200, { ...manifest, cacheDir: store.rootDir })
+          return
+        }
+        sendJson(res, 400, { error: 'missing_item_or_character_id' })
         return
       }
 
