@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { ChevronDown, ChevronUp } from 'lucide-react'
 import {
   getCharacterName,
   getHomeUnit,
@@ -16,6 +17,8 @@ export interface CharacterPickerProps {
   availableUnitsForChar: string[]
   selectedUnit: string
   onSelectUnit: (unit: string) => void
+  collapsed?: boolean
+  onToggleCollapsed?: () => void
 }
 
 export function CharacterPicker({
@@ -27,6 +30,8 @@ export function CharacterPicker({
   availableUnitsForChar,
   selectedUnit,
   onSelectUnit,
+  collapsed = false,
+  onToggleCollapsed,
 }: CharacterPickerProps) {
   const groups = UNITS.map((u) => ({
     ...u,
@@ -40,6 +45,50 @@ export function CharacterPicker({
     groups.find((g) =>
       browsing?.forChar === selectedCharId ? g.id === browsing.unitId : g.field === homeField,
     ) ?? groups[0]
+
+  const selectedUnitMeta =
+    UNITS.find((u) => u.field === selectedUnit) ??
+    UNITS.find((u) => u.field === homeField) ??
+    activeGroup
+  const selectedUnitColor = selectedUnitMeta?.color ?? '#33ccbb'
+  const selectedUnitBadge = selectedUnitMeta?.shortName ?? getUnitDisplayName(selectedUnit)
+
+  if (collapsed) {
+    return (
+      <div className="char-picker char-picker-collapsed" id="character-picker">
+        <button
+          type="button"
+          className="panel-collapsed-bar"
+          aria-expanded="false"
+          aria-label="展开角色选择面板"
+          title="点击展开角色选择面板"
+          onClick={onToggleCollapsed}
+        >
+          <span className="panel-collapsed-left">
+            <img
+              src={resolver.resolveCharacterIconUrl(selectedCharId)}
+              alt={getCharacterName(selectedCharId)}
+              className="panel-collapsed-avatar"
+              style={{ '--char-unit-color': selectedUnitColor } as React.CSSProperties}
+            />
+            <span className="panel-collapsed-name">{getCharacterName(selectedCharId)}</span>
+            {selectedUnitBadge && (
+              <span
+                className="panel-collapsed-badge"
+                style={{ '--char-unit-color': selectedUnitColor } as React.CSSProperties}
+              >
+                {selectedUnitBadge}
+              </span>
+            )}
+          </span>
+          <span className="panel-collapsed-expand">
+            <span>展开选人</span>
+            <ChevronDown size={15} />
+          </span>
+        </button>
+      </div>
+    )
+  }
 
   return (
     <div className="char-picker" id="character-picker">
@@ -130,6 +179,21 @@ export function CharacterPicker({
               </button>
             )
           })}
+        </div>
+      )}
+
+      {onToggleCollapsed && (
+        <div className="panel-collapse-divider">
+          <button
+            type="button"
+            className="panel-collapse-handle"
+            aria-expanded="true"
+            aria-label="收起角色选择面板"
+            title="收起上方角色面板"
+            onClick={onToggleCollapsed}
+          >
+            <ChevronUp size={14} />
+          </button>
         </div>
       )}
     </div>

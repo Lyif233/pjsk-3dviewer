@@ -1,5 +1,7 @@
 import {
   Camera,
+  ChevronDown,
+  ChevronUp,
   PersonStanding,
   Redo2,
   RotateCcw,
@@ -30,6 +32,10 @@ export interface StudioPanelProps {
   studioState: StudioState
   characterTitle: string
   costumeSubtitle: string
+  characterIconUrl?: string | null
+  unitColor?: string
+  headerCollapsed?: boolean
+  onToggleHeaderCollapsed?: () => void
   canUndo: boolean
   canRedo: boolean
   onUndo: () => void
@@ -91,6 +97,10 @@ export function StudioPanel(props: StudioPanelProps) {
     studioState,
     characterTitle,
     costumeSubtitle,
+    characterIconUrl,
+    unitColor = '#33ccbb',
+    headerCollapsed = false,
+    onToggleHeaderCollapsed,
     canUndo,
     canRedo,
     onUndo,
@@ -102,67 +112,153 @@ export function StudioPanel(props: StudioPanelProps) {
 
   return (
     <div className="studio-panel" id="studio-console-panel">
-      {/* Compact character/look summary bar */}
-      <div className="studio-look-summary">
-        <div className="studio-look-text">
-          <strong>{characterTitle || '未选择角色'}</strong>
-          <span>{costumeSubtitle}</span>
+      {headerCollapsed ? (
+        <div className="studio-collapsed-bar">
+          <div className="studio-collapsed-identity" title={`${characterTitle} · ${costumeSubtitle}`}>
+            {characterIconUrl && (
+              <img
+                src={characterIconUrl}
+                alt={characterTitle || '角色'}
+                className="studio-collapsed-avatar"
+                style={{ '--char-unit-color': unitColor } as React.CSSProperties}
+              />
+            )}
+            <strong className="studio-collapsed-name">{characterTitle || '未选择角色'}</strong>
+          </div>
+          <div className="studio-collapsed-actions">
+            <button
+              type="button"
+              className="studio-compact-icon-btn"
+              onClick={onJumpToWardrobe}
+              title="返回衣柜换装（保留全部摄影棚状态）"
+              aria-label="返回衣柜换装"
+            >
+              <Shirt size={13} />
+            </button>
+            <span className="studio-compact-divider" aria-hidden="true" />
+            <button
+              type="button"
+              className="studio-compact-icon-btn"
+              disabled={!canUndo}
+              onClick={onUndo}
+              title="撤销 (Ctrl+Z)"
+              aria-label="撤销"
+            >
+              <Undo2 size={13} />
+            </button>
+            <button
+              type="button"
+              className="studio-compact-icon-btn"
+              disabled={!canRedo}
+              onClick={onRedo}
+              title="重做 (Ctrl+Y)"
+              aria-label="重做"
+            >
+              <Redo2 size={13} />
+            </button>
+            <button
+              type="button"
+              className="studio-compact-icon-btn"
+              onClick={onResetCurrentTab}
+              title="重置当前子页签参数"
+              aria-label="重置当前子页签参数"
+            >
+              <RotateCcw size={13} />
+            </button>
+            {onToggleHeaderCollapsed && (
+              <button
+                type="button"
+                className="studio-compact-icon-btn studio-compact-expand-btn"
+                aria-expanded="false"
+                aria-label="展开角色摘要与完整操作栏"
+                title="展开角色摘要与完整操作栏"
+                onClick={onToggleHeaderCollapsed}
+              >
+                <ChevronDown size={15} />
+              </button>
+            )}
+          </div>
         </div>
-        <button
-          type="button"
-          className="mini-action-btn"
-          onClick={onJumpToWardrobe}
-          title="返回衣柜换装（保留全部摄影棚状态）"
-        >
-          <Shirt size={12} />
-          去换装
-        </button>
-      </div>
+      ) : (
+        <div className="studio-header-expanded">
+          {/* Compact character/look summary bar */}
+          <div className="studio-look-summary">
+            <div className="studio-look-text">
+              <strong>{characterTitle || '未选择角色'}</strong>
+              <span>{costumeSubtitle}</span>
+            </div>
+            <button
+              type="button"
+              className="mini-action-btn"
+              onClick={onJumpToWardrobe}
+              title="返回衣柜换装（保留全部摄影棚状态）"
+            >
+              <Shirt size={12} />
+              去换装
+            </button>
+          </div>
 
-      {/* Persistent Undo/Redo/Reset action bar */}
-      <div className="studio-action-bar">
-        <div className="studio-action-group">
-          <button
-            type="button"
-            className="mini-action-btn"
-            disabled={!canUndo}
-            onClick={onUndo}
-            title="撤销 (Ctrl+Z)"
-          >
-            <Undo2 size={13} />
-            撤销
-          </button>
-          <button
-            type="button"
-            className="mini-action-btn"
-            disabled={!canRedo}
-            onClick={onRedo}
-            title="重做 (Ctrl+Y)"
-          >
-            <Redo2 size={13} />
-            重做
-          </button>
+          {/* Persistent Undo/Redo/Reset action bar */}
+          <div className="studio-action-bar">
+            <div className="studio-action-group">
+              <button
+                type="button"
+                className="mini-action-btn"
+                disabled={!canUndo}
+                onClick={onUndo}
+                title="撤销 (Ctrl+Z)"
+              >
+                <Undo2 size={13} />
+                撤销
+              </button>
+              <button
+                type="button"
+                className="mini-action-btn"
+                disabled={!canRedo}
+                onClick={onRedo}
+                title="重做 (Ctrl+Y)"
+              >
+                <Redo2 size={13} />
+                重做
+              </button>
+            </div>
+            <div className="studio-action-group">
+              <button
+                type="button"
+                className="mini-action-btn"
+                onClick={onResetCurrentTab}
+                title="重置当前子页签参数"
+              >
+                <RotateCcw size={12} />
+                重置本页
+              </button>
+              <button
+                type="button"
+                className="danger-btn"
+                onClick={onResetAll}
+                title="一键复位所有摄影棚参数至默认"
+              >
+                全部复位
+              </button>
+            </div>
+          </div>
+
+          {onToggleHeaderCollapsed && (
+            <div className="panel-collapse-divider studio-collapse-divider">
+              <button
+                type="button"
+                className="panel-collapse-handle"
+                aria-expanded="true"
+                aria-label="收起上方信息栏"
+                title="收起上方信息栏"
+                onClick={onToggleHeaderCollapsed}
+              >
+                <ChevronUp size={14} />
+              </button>
+            </div>
+          )}
         </div>
-        <div className="studio-action-group">
-          <button
-            type="button"
-            className="mini-action-btn"
-            onClick={onResetCurrentTab}
-            title="重置当前子页签参数"
-          >
-            <RotateCcw size={12} />
-            重置本页
-          </button>
-          <button
-            type="button"
-            className="danger-btn"
-            onClick={onResetAll}
-            title="一键复位所有摄影棚参数至默认"
-          >
-            全部复位
-          </button>
-        </div>
-      </div>
+      )}
 
       {/* Four sub-tabs */}
       <div className="studio-subtabs" role="tablist" aria-label="摄影棚功能分类">

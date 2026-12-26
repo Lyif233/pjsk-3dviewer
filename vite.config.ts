@@ -2,9 +2,10 @@ import path from 'node:path'
 import react from '@vitejs/plugin-react'
 import { defineConfig } from 'vitest/config'
 import { localCacheApiPlugin } from './server/cacheApiPlugin.ts'
+import { mcpStagePlugin } from './server/mcpPlugin.ts'
 
 export default defineConfig({
-  plugins: [react(), localCacheApiPlugin()],
+  plugins: [react(), mcpStagePlugin(), localCacheApiPlugin()],
   resolve: {
     alias: {
       '@': path.resolve(import.meta.dirname, './src'),

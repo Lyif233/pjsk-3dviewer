@@ -775,6 +775,50 @@ export class StageController {
     return this.actor?.motionPlayer.phase ?? 'intro'
   }
 
+  hasActiveActor(): boolean {
+    return this.actor !== null
+  }
+
+  getBoneRestQuaternion(boneName: string): [number, number, number, number] | null {
+    if (!this.actor) return null
+    const node = this.actor.rig.byName.get(boneName) ?? this.actor.rootGroup.getObjectByName(boneName)
+    if (!node) return null
+    const rest = this.actor.rig.rest.get(node)
+    if (!rest) return null
+    const q = rest.quaternion
+    // Convert Unity left-handed rest quaternion to Three.js right-handed glTF space (matches MotionPlayer.applyRestTransforms)
+    return [q[0], q[1] === 0 ? 0 : -q[1], q[2] === 0 ? 0 : -q[2], q[3]]
+  }
+
+  getBoneCurrentQuaternion(boneName: string): [number, number, number, number] | null {
+    if (!this.actor) return null
+    const node = this.actor.rig.byName.get(boneName) ?? this.actor.rootGroup.getObjectByName(boneName)
+    if (!node) return null
+    const q = node.quaternion
+    return [q.x, q.y, q.z, q.w]
+  }
+
+  getHipRestPosition(): [number, number, number] | null {
+    if (!this.actor) return null
+    const node = this.actor.rig.byName.get('Hip') ?? this.actor.rootGroup.getObjectByName('Hip')
+    if (!node) return null
+    const rest = this.actor.rig.rest.get(node)
+    if (!rest) return null
+    const p = rest.position
+    return [p[0] === 0 ? 0 : -p[0], p[1], p[2]]
+  }
+
+  getTimelineInfo(): { phase: MotionPhase; time: number; duration: number; playing: boolean } | null {
+    if (!this.actor) return null
+    const phase = this.actor.motionPlayer.phase
+    return {
+      phase,
+      time: this.actor.motionPlayer.time,
+      duration: this.actor.motionPlayer.durationOf(phase),
+      playing: this.playing,
+    }
+  }
+
   // ---------------------------------------------------------------- Timeline API
 
   scrubTo(phase: MotionPhase, targetTime: number): void {

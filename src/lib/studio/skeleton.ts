@@ -312,7 +312,13 @@ export interface HandGesturePreset {
   leftAngles: Record<FingerName, [[number, number, number], [number, number, number], [number, number, number]]>
 }
 
-function eulerDegToQuat(x: number, y: number, z: number): [number, number, number, number] {
+export type QuatTuple = [number, number, number, number]
+export type Vec3Tuple = [number, number, number]
+export type RestQuatLookup = (boneName: string) => readonly [number, number, number, number] | undefined
+
+export const IDENTITY_QUAT: QuatTuple = [0, 0, 0, 1]
+
+export function eulerDegToQuat(x: number, y: number, z: number): QuatTuple {
   const q = new THREE.Quaternion().setFromEuler(
     new THREE.Euler(
       THREE.MathUtils.degToRad(x),
@@ -322,6 +328,75 @@ function eulerDegToQuat(x: number, y: number, z: number): [number, number, numbe
     ),
   )
   return [q.x, q.y, q.z, q.w]
+}
+
+/**
+ * Computes `q_final = q_rest * q_eulerXYZ` so that `[0, 0, 0]` always restores
+ * the bone's exact bind-pose rest quaternion even when `restQuat` is non-identity.
+ */
+export function bindRelativeEulerToQuat(
+  restQuat: readonly [number, number, number, number],
+  eulerDeg: readonly [number, number, number],
+): QuatTuple {
+  const qRest = new THREE.Quaternion(restQuat[0], restQuat[1], restQuat[2], restQuat[3]).normalize()
+  const qDelta = new THREE.Quaternion().setFromEuler(
+    new THREE.Euler(
+      THREE.MathUtils.degToRad(eulerDeg[0]),
+      THREE.MathUtils.degToRad(eulerDeg[1]),
+      THREE.MathUtils.degToRad(eulerDeg[2]),
+      'XYZ',
+    ),
+  )
+  qRest.multiply(qDelta).normalize()
+  return [qRest.x, qRest.y, qRest.z, qRest.w]
+}
+
+function round1(v: number): number {
+  const r = Math.round(v * 10) / 10
+  return Object.is(r, -0) ? 0 : r
+}
+
+/**
+ * Inverse of `bindRelativeEulerToQuat`: computes `q_delta = q_rest^{-1} * q_current`
+ * and returns XYZ Euler angles in degrees (rounded to 1 decimal place).
+ */
+export function quatToBindRelativeEuler(
+  restQuat: readonly [number, number, number, number],
+  currentQuat: readonly [number, number, number, number],
+): Vec3Tuple {
+  const qRestInv = new THREE.Quaternion(restQuat[0], restQuat[1], restQuat[2], restQuat[3])
+    .normalize()
+    .invert()
+  const qCurr = new THREE.Quaternion(
+    currentQuat[0],
+    currentQuat[1],
+    currentQuat[2],
+    currentQuat[3],
+  ).normalize()
+  const qDelta = qRestInv.multiply(qCurr).normalize()
+  const euler = new THREE.Euler().setFromQuaternion(qDelta, 'XYZ')
+  return [
+    round1(THREE.MathUtils.radToDeg(euler.x)),
+    round1(THREE.MathUtils.radToDeg(euler.y)),
+    round1(THREE.MathUtils.radToDeg(euler.z)),
+  ]
+}
+
+/**
+ * Concise anatomical axis reference for T-Pose bind-relative Euler XYZ degrees
+ * (character faces +Z, up +Y, character's left is +X, character's right is -X).
+ */
+export const ANATOMICAL_AXIS_GUIDE: Record<string, string> = {
+  coordinateSystem: 'Right-handed glTF T-Pose (character faces +Z, up +Y, left +X, right -X). All bone angles are XYZ Euler degrees relative to each bone bind rest quaternion ([0,0,0] = T-Pose).',
+  Head_and_Neck: '+x nods chin down / -x tilts chin up; +y turns toward character left / -y turns right; +z tilts toward right shoulder / -z tilts toward left shoulder.',
+  Spine_Chest_Waist: '+x leans forward / -x leans back; +y twists torso left / -y twists right; +z bends right / -z bends left.',
+  Left_Arm: 'Extends along +X in T-Pose. -z lowers arm down toward side (-68 = natural hang), +z raises arm up; -y swings arm forward across chest, +y swings backward.',
+  Right_Arm: 'Extends along -X in T-Pose (sagittal mirror of Left_Arm). +z lowers arm down toward side (+68 = natural hang), -z raises arm up; +y swings arm forward across chest, -y swings backward.',
+  Left_Elbow: '-y bends left forearm forward/inward (e.g. -90 = right angle bend).',
+  Right_Elbow: '+y bends right forearm forward/inward (e.g. +90 = right angle bend).',
+  Left_Thigh_and_Right_Thigh: '-x lifts thigh forward, +x swings thigh back; +z abducts Left_Thigh outward, -z abducts Right_Thigh outward.',
+  Left_Knee_and_Right_Knee: '+x bends knee backward (0..135).',
+  mirrorRule: 'Sagittal mirror between Left_* and Right_* preserves x and negates y and z.',
 }
 
 export const HAND_GESTURE_PRESETS: HandGesturePreset[] = [
@@ -399,6 +474,7 @@ export function applyHandGesture(
   boneOverrides: Record<string, BoneOverride>,
   hand: 'left' | 'right' | 'both',
   gestureId: string,
+  restLookup?: RestQuatLookup,
 ): Record<string, BoneOverride> {
   const preset = HAND_GESTURE_PRESETS.find((p) => p.id === gestureId)
   if (!preset) return boneOverrides
@@ -412,8 +488,13 @@ export function applyHandGesture(
       const joints = preset.leftAngles[finger]
       joints.forEach(([x, y, z], idx) => {
         const boneName = `${side}_${finger}_0${idx + 1}`
-        const leftQuat = eulerDegToQuat(x, y, z)
-        const quaternion = side === 'Left' ? leftQuat : mirrorQuaternionSagittal(leftQuat)
+        const euler: Vec3Tuple = side === 'Left' ? [x, y, z] : [x, y === 0 ? 0 : -y, z === 0 ? 0 : -z]
+        const rest = restLookup?.(boneName)
+        const quaternion = rest
+          ? bindRelativeEulerToQuat(rest, euler)
+          : side === 'Left'
+            ? eulerDegToQuat(x, y, z)
+            : mirrorQuaternionSagittal(eulerDegToQuat(x, y, z))
         next[boneName] = { quaternion }
       })
     }

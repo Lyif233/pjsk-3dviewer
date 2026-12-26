@@ -1,4 +1,4 @@
-import { Clapperboard, Database, Filter, Shirt, WifiOff } from 'lucide-react'
+import { Check, Clapperboard, Copy, Database, Filter, Shirt, WifiOff } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { CacheManagerModal } from '@/components/CacheManagerModal'
 import { CharacterPicker } from '@/components/CharacterPicker'
@@ -44,6 +44,7 @@ import {
   showable,
 } from '@/lib/look/look'
 import type { Costume3dSelection } from '@/lib/look/types'
+import { useMcpStageBridge } from '@/lib/mcp/useMcpStageBridge'
 import { AssetResolver, type RoleRef } from '@/lib/resolver/AssetResolver'
 import type {
   ActorMetadataSnapshot,
@@ -173,6 +174,8 @@ export default function App() {
   const [cachedOnly, setCachedOnly] = useState(false)
   const [offlineDetected, setOfflineDetected] = useState(false)
   const [drawerOpen, setDrawerOpen] = useState(false)
+  const [wardrobeHeaderCollapsed, setWardrobeHeaderCollapsed] = useState(false)
+  const [studioHeaderCollapsed, setStudioHeaderCollapsed] = useState(false)
   const [activeJobs, setActiveJobs] = useState<Record<string, ActiveCacheJob>>({})
 
   const serverKey = `${server}:${line}`
@@ -828,7 +831,10 @@ export default function App() {
 
   // ---------------------------------------------------------------- Studio Undo / Redo & Actions
 
+  const cancelMcpTransitionRef = useRef<() => void>(() => {})
+
   const handleBeginDrag = useCallback(() => {
+    cancelMcpTransitionRef.current()
     historyRef.current.beginTransaction(creativeSnapshotOf(studioStateRef.current))
   }, [])
 
@@ -839,6 +845,7 @@ export default function App() {
   }, [syncHistoryFlags])
 
   const handleUndo = useCallback(() => {
+    cancelMcpTransitionRef.current()
     const prev = historyRef.current.undo(creativeSnapshotOf(studioStateRef.current))
     if (!prev) return
     setStudioState((cur) => applyCreativeSnapshot(cur, prev))
@@ -846,6 +853,7 @@ export default function App() {
   }, [syncHistoryFlags])
 
   const handleRedo = useCallback(() => {
+    cancelMcpTransitionRef.current()
     const next = historyRef.current.redo(creativeSnapshotOf(studioStateRef.current))
     if (!next) return
     setStudioState((cur) => applyCreativeSnapshot(cur, next))
@@ -890,6 +898,7 @@ export default function App() {
 
   const commitDiscreteStudioChange = useCallback(
     (updater: (prev: StudioState) => StudioState) => {
+      cancelMcpTransitionRef.current()
       setStudioState((prev) => {
         const next = updater(prev)
         if (historyRef.current.recordBefore(creativeSnapshotOf(prev), creativeSnapshotOf(next))) {
@@ -1010,6 +1019,72 @@ export default function App() {
     : rolesLoading
       ? '正在连接数据源…'
       : ''
+
+  const [mcpPopoverOpen, setMcpPopoverOpen] = useState(false)
+  const [mcpCopiedKey, setMcpCopiedKey] = useState<'http' | 'stdio' | null>(null)
+
+  const recordMcpHistory = useCallback(
+    (before: StudioState, after: StudioState) => {
+      if (historyRef.current.recordBefore(creativeSnapshotOf(before), creativeSnapshotOf(after))) {
+        queueMicrotask(() => syncHistoryFlags())
+      }
+    },
+    [syncHistoryFlags],
+  )
+
+  const { status: mcpStatus, cancelTransition: cancelMcpTransition } = useMcpStageBridge({
+    enabled: localApiAvailable,
+    stageRef,
+    studioStateRef,
+    setStudioState,
+    recordHistory: recordMcpHistory,
+    characterTitle,
+    unitName,
+    costumeSubtitle,
+    activeRole,
+    availableMotionRoles,
+    expressionDescriptors: actorMeta.expressions,
+    availableBones: actorMeta.availableBones,
+  })
+
+  useEffect(() => {
+    cancelMcpTransitionRef.current = cancelMcpTransition
+  }, [cancelMcpTransition])
+
+  useEffect(() => {
+    cancelMcpTransition()
+  }, [activeRole?.characterId, activeRole?.unit, cancelMcpTransition])
+
+  const mcpEndpointUrl =
+    typeof window !== 'undefined' ? `${window.location.origin}/mcp` : 'http://127.0.0.1:5173/mcp'
+
+  const handleCopyMcp = useCallback(
+    async (kind: 'http' | 'stdio') => {
+      const text =
+        kind === 'http'
+          ? mcpEndpointUrl
+          : JSON.stringify(
+              {
+                mcpServers: {
+                  'pjsk-3dviewer': {
+                    command: 'pnpm',
+                    args: ['--dir', '<项目绝对路径>', '--silent', 'mcp'],
+                  },
+                },
+              },
+              null,
+              2,
+            )
+      try {
+        await navigator.clipboard.writeText(text)
+        setMcpCopiedKey(kind)
+        window.setTimeout(() => setMcpCopiedKey((cur) => (cur === kind ? null : cur)), 1600)
+      } catch {
+        // clipboard may be unavailable in non-secure context
+      }
+    },
+    [mcpEndpointUrl],
+  )
 
   const screenshotBaseName = `${charName}-${costumeDisplayName}-${colorDisplayName}`
 
@@ -1309,6 +1384,64 @@ export default function App() {
 
           {localApiAvailable && (
             <>
+              <div className="mcp-status-wrap">
+                <button
+                  type="button"
+                  id="mcp-status-btn"
+                  className="mcp-status-pill"
+                  data-status={mcpStatus}
+                  aria-expanded={mcpPopoverOpen}
+                  onClick={() => setMcpPopoverOpen((v) => !v)}
+                  title={
+                    mcpStatus === 'busy'
+                      ? 'MCP 正在操控当前 3D 舞台（点击查看接入配置）'
+                      : mcpStatus === 'ready'
+                        ? `本地 MCP 已就绪: ${mcpEndpointUrl}（点击查看接入配置）`
+                        : '本地 MCP 舞台桥接重连中…'
+                  }
+                >
+                  <span className="mcp-status-dot" aria-hidden="true" />
+                  <span>
+                    {mcpStatus === 'busy'
+                      ? 'MCP 操控中'
+                      : mcpStatus === 'ready'
+                        ? 'MCP 就绪'
+                        : 'MCP 未连接'}
+                  </span>
+                </button>
+
+                {mcpPopoverOpen && (
+                  <div className="mcp-popover" role="dialog" aria-label="本地 MCP 接入配置">
+                    <div className="mcp-popover-title">本地 MCP 舞台控制（零落盘）</div>
+                    <p className="mcp-popover-desc">
+                      外部 AI 客户端可直接连接 Streamable HTTP 端点，或使用 stdio 脚本转发。所有姿态修改均支持 Ctrl+Z 撤回。
+                    </p>
+                    <div className="mcp-popover-row">
+                      <code className="mcp-popover-code">{mcpEndpointUrl}</code>
+                      <button
+                        type="button"
+                        className="mini-action-btn"
+                        onClick={() => void handleCopyMcp('http')}
+                      >
+                        {mcpCopiedKey === 'http' ? <Check size={12} /> : <Copy size={12} />}
+                        {mcpCopiedKey === 'http' ? '已复制' : '复制 URL'}
+                      </button>
+                    </div>
+                    <div className="mcp-popover-row">
+                      <code className="mcp-popover-code">pnpm --silent mcp</code>
+                      <button
+                        type="button"
+                        className="mini-action-btn"
+                        onClick={() => void handleCopyMcp('stdio')}
+                      >
+                        {mcpCopiedKey === 'stdio' ? <Check size={12} /> : <Copy size={12} />}
+                        {mcpCopiedKey === 'stdio' ? '已复制' : '复制配置'}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
               <button
                 type="button"
                 id="toggle-cached-only"
@@ -1439,6 +1572,12 @@ export default function App() {
               studioState={studioState}
               characterTitle={characterTitle}
               costumeSubtitle={costumeSubtitle}
+              characterIconUrl={
+                activeRole ? resolver.resolveCharacterIconUrl(activeRole.characterId) : null
+              }
+              unitColor={unitColor}
+              headerCollapsed={studioHeaderCollapsed}
+              onToggleHeaderCollapsed={() => setStudioHeaderCollapsed((v) => !v)}
               canUndo={canUndo}
               canRedo={canRedo}
               onUndo={handleUndo}
@@ -1526,6 +1665,8 @@ export default function App() {
                     cascadeSelectUnit(prev, activeRole?.characterId ?? 21, u),
                   )
                 }
+                collapsed={wardrobeHeaderCollapsed}
+                onToggleCollapsed={() => setWardrobeHeaderCollapsed((v) => !v)}
               />
 
               <WardrobePanel
