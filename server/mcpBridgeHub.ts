@@ -24,6 +24,16 @@ export interface BridgeStatusSnapshot {
   connectedClients: number
   mcpActive: boolean
   lastCallAt: number | null
+  allowExternalAccess: boolean
+}
+
+export interface StageBridgeHubOptions {
+  allowExternalAccess?: boolean
+}
+
+function readDefaultAllowExternalAccess(): boolean {
+  const raw = process.env.PJSK_MCP_ALLOW_EXTERNAL?.trim().toLowerCase()
+  return raw === '1' || raw === 'true'
 }
 
 /**
@@ -36,8 +46,11 @@ export class StageBridgeHub {
   private readonly pending = new Map<string, PendingRpc>()
   private activeCalls = 0
   private lastCallAt: number | null = null
+  private allowExternalAccess: boolean
 
-  constructor() {
+  constructor(options: StageBridgeHubOptions = {}) {
+    this.allowExternalAccess = options.allowExternalAccess ?? readDefaultAllowExternalAccess()
+
     this.wss.on('connection', (ws: WebSocket) => {
       const now = Date.now()
       const clientId = crypto.randomUUID()
@@ -66,6 +79,17 @@ export class StageBridgeHub {
     })
   }
 
+  getAllowExternalAccess(): boolean {
+    return this.allowExternalAccess
+  }
+
+  setAllowExternalAccess(enabled: boolean): void {
+    const next = Boolean(enabled)
+    if (this.allowExternalAccess === next) return
+    this.allowExternalAccess = next
+    this.broadcastStatus()
+  }
+
   /**
    * Handles HTTP `upgrade` events only for `/api/mcp-ws`, leaving Vite HMR untouched.
    * Returns `true` if the upgrade request was handled (or rejected by security policy).
@@ -81,7 +105,7 @@ export class StageBridgeHub {
     if (pathname !== MCP_WS_PATH) return false
 
     const origin = req.headers.origin
-    if (origin && !isLoopbackOrigin(origin)) {
+    if (!this.allowExternalAccess && origin && !isLoopbackOrigin(origin)) {
       socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
       socket.destroy()
       return true
@@ -98,6 +122,7 @@ export class StageBridgeHub {
       connectedClients: this.clients.size,
       mcpActive: this.activeCalls > 0,
       lastCallAt: this.lastCallAt,
+      allowExternalAccess: this.allowExternalAccess,
     }
   }
 
@@ -269,6 +294,7 @@ export class StageBridgeHub {
           mcpActive: this.activeCalls > 0,
           lastCallAt: this.lastCallAt,
           connectedClients: this.clients.size,
+          allowExternalAccess: this.allowExternalAccess,
         }),
       )
     } catch {

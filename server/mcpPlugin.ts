@@ -63,26 +63,59 @@ export function createMcpHttpHandler(hub: StageBridgeHub) {
       return true
     }
 
-    if (pathname !== '/mcp') return false
-
-    // Local loopback security validation (prevents DNS rebinding & cross-site hijacking)
-    if (!isLoopbackHost(req.headers.host)) {
-      sendJson(res, 403, {
-        jsonrpc: '2.0',
-        id: null,
-        error: { code: -32000, message: 'Forbidden: MCP endpoint accepts loopback Host only' },
-      })
+    if (pathname === '/api/mcp/config') {
+      if (req.method === 'GET') {
+        sendJson(res, 200, { allowExternalAccess: hub.getAllowExternalAccess() })
+        return true
+      }
+      if (req.method === 'POST') {
+        let body: unknown
+        try {
+          body = await readJsonBody(req)
+        } catch {
+          sendJson(res, 400, { error: 'Invalid JSON body' })
+          return true
+        }
+        if (
+          !body ||
+          typeof body !== 'object' ||
+          typeof (body as { allowExternalAccess?: unknown }).allowExternalAccess !== 'boolean'
+        ) {
+          sendJson(res, 400, { error: 'allowExternalAccess (boolean) is required' })
+          return true
+        }
+        hub.setAllowExternalAccess((body as { allowExternalAccess: boolean }).allowExternalAccess)
+        sendJson(res, 200, { allowExternalAccess: hub.getAllowExternalAccess() })
+        return true
+      }
+      res.statusCode = 405
+      res.setHeader('Allow', 'GET, POST')
+      res.end()
       return true
     }
 
-    const origin = req.headers.origin
-    if (origin && !isLoopbackOrigin(origin)) {
-      sendJson(res, 403, {
-        jsonrpc: '2.0',
-        id: null,
-        error: { code: -32000, message: 'Forbidden: non-loopback Origin rejected' },
-      })
-      return true
+    if (pathname !== '/mcp') return false
+
+    // Local loopback security validation (prevents DNS rebinding & cross-site hijacking)
+    if (!hub.getAllowExternalAccess()) {
+      if (!isLoopbackHost(req.headers.host)) {
+        sendJson(res, 403, {
+          jsonrpc: '2.0',
+          id: null,
+          error: { code: -32000, message: 'Forbidden: MCP endpoint accepts loopback Host only' },
+        })
+        return true
+      }
+
+      const origin = req.headers.origin
+      if (origin && !isLoopbackOrigin(origin)) {
+        sendJson(res, 403, {
+          jsonrpc: '2.0',
+          id: null,
+          error: { code: -32000, message: 'Forbidden: non-loopback Origin rejected' },
+        })
+        return true
+      }
     }
 
     if (req.method === 'GET' || req.method === 'DELETE') {

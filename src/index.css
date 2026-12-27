@@ -2546,3 +2546,38 @@ select {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+.mcp-popover-setting {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-top: 8px;
+  margin-top: 2px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.mcp-popover-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.mcp-popover-toggle input[type='checkbox'] {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--accent, #22c55e);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.mcp-popover-hint {
+  margin: 0;
+  font-size: 0.69rem;
+  line-height: 1.4;
+  color: var(--text-secondary);
+}

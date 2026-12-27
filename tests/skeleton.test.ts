@@ -3,10 +3,13 @@ import {
   applyHandGesture,
   clearHandOverrides,
   copySidePose,
+  eulerDegToQuat,
   flipPose,
+  IDENTITY_QUAT,
   isBoneEditable,
   isEditableHumanoidBone,
   mirrorQuaternionSagittal,
+  quatToBindRelativeEuler,
   stripPhysicsBoneOverrides,
 } from '@/lib/studio/skeleton'
 import type { BoneOverride } from '@/lib/studio/types'
@@ -73,5 +76,18 @@ describe('studio/skeleton', () => {
 
     const cleared = clearHandOverrides(peace, 'left')
     expect(Object.keys(cleared)).toHaveLength(0)
+  })
+
+  it('curls Left fingers with +Z and Right fingers with -Z and respects bind restLookup', () => {
+    const fist = applyHandGesture({}, 'both', 'fist', () => IDENTITY_QUAT)
+    const leftIndex = quatToBindRelativeEuler(IDENTITY_QUAT, fist.Left_Index_01.quaternion)
+    const rightIndex = quatToBindRelativeEuler(IDENTITY_QUAT, fist.Right_Index_01.quaternion)
+    expect(leftIndex[2]).toBeGreaterThan(60)
+    expect(rightIndex[2]).toBeLessThan(-60)
+
+    const nonIdentityRest = eulerDegToQuat(15, -20, 10)
+    const withRest = applyHandGesture({}, 'left', 'fist', () => nonIdentityRest)
+    const delta = quatToBindRelativeEuler(nonIdentityRest, withRest.Left_Index_01.quaternion)
+    expect(delta[2]).toBeCloseTo(78, 0)
   })
 })

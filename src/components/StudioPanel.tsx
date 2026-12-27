@@ -12,7 +12,7 @@ import {
 } from 'lucide-react'
 import type { RoleRef } from '@/lib/resolver/AssetResolver'
 import type { BlendShapeDescriptor } from '@/lib/studio/blendshapes'
-import type { BoneTreeGroup } from '@/lib/studio/skeleton'
+import type { BoneTreeGroup, RestQuatLookup } from '@/lib/studio/skeleton'
 import type {
   MotionSourceRef,
   StoredStudioPresetEntry,
@@ -65,6 +65,7 @@ export interface StudioPanelProps {
   onPoseChange: (next: StudioState['pose']) => void
   onPoseDiscreteChange: (next: StudioState['pose']) => void
   onToggleFreezePhysics: () => void
+  getBoneRestQuaternion?: RestQuatLookup
   // Environment tab
   onLightingChange: (next: StudioState['lighting']) => void
   onBackgroundChange: (next: StudioState['background']) => void
@@ -312,6 +313,7 @@ export function StudioPanel(props: StudioPanelProps) {
             onPoseChange={props.onPoseChange}
             onPoseDiscreteChange={props.onPoseDiscreteChange}
             onToggleFreezePhysics={props.onToggleFreezePhysics}
+            getBoneRestQuaternion={props.getBoneRestQuaternion}
           />
         )}
 

@@ -24,6 +24,7 @@ import {
   HAND_GESTURE_PRESETS,
   HUMANOID_BONE_GROUPS,
   type BoneTreeGroup,
+  type RestQuatLookup,
 } from '@/lib/studio/skeleton'
 import type { BodyMotionSource, FaceMotionSource, MotionSourceRef, StudioPoseState } from '@/lib/studio/types'
 
@@ -44,6 +45,7 @@ export interface MotionPoseTabProps {
   onPoseChange: (next: StudioPoseState) => void
   onPoseDiscreteChange: (next: StudioPoseState) => void
   onToggleFreezePhysics: () => void
+  getBoneRestQuaternion?: RestQuatLookup
 }
 
 function encodeRoleRef(ref: MotionSourceRef): string {
@@ -79,6 +81,7 @@ export function MotionPoseTab({
   onPoseChange,
   onPoseDiscreteChange,
   onToggleFreezePhysics,
+  getBoneRestQuaternion,
 }: MotionPoseTabProps) {
   const [handTarget, setHandTarget] = useState<'left' | 'right' | 'both'>('both')
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>(() => {
@@ -316,7 +319,12 @@ export function MotionPoseTab({
               onClick={() =>
                 onPoseDiscreteChange({
                   ...pose,
-                  boneOverrides: applyHandGesture(pose.boneOverrides, handTarget, g.id),
+                  boneOverrides: applyHandGesture(
+                    pose.boneOverrides,
+                    handTarget,
+                    g.id,
+                    getBoneRestQuaternion,
+                  ),
                 })
               }
             >

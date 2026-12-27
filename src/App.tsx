@@ -1022,6 +1022,45 @@ export default function App() {
 
   const [mcpPopoverOpen, setMcpPopoverOpen] = useState(false)
   const [mcpCopiedKey, setMcpCopiedKey] = useState<'http' | 'stdio' | null>(null)
+  const [mcpAllowExternal, setMcpAllowExternal] = useState(false)
+  const [mcpConfigSaving, setMcpConfigSaving] = useState(false)
+
+  useEffect(() => {
+    if (!localApiAvailable) return
+    let cancelled = false
+    void fetch('/api/mcp/config')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { allowExternalAccess?: boolean } | null) => {
+        if (!cancelled && data && typeof data.allowExternalAccess === 'boolean') {
+          setMcpAllowExternal(data.allowExternalAccess)
+        }
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [localApiAvailable, mcpPopoverOpen])
+
+  const handleToggleMcpExternal = useCallback(async (next: boolean) => {
+    setMcpConfigSaving(true)
+    try {
+      const res = await fetch('/api/mcp/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ allowExternalAccess: next }),
+      })
+      if (res.ok) {
+        const data = (await res.json()) as { allowExternalAccess?: boolean }
+        if (typeof data.allowExternalAccess === 'boolean') {
+          setMcpAllowExternal(data.allowExternalAccess)
+        }
+      }
+    } catch {
+      // ignore network failure
+    } finally {
+      setMcpConfigSaving(false)
+    }
+  }, [])
 
   const recordMcpHistory = useCallback(
     (before: StudioState, after: StudioState) => {
@@ -1438,6 +1477,23 @@ export default function App() {
                         {mcpCopiedKey === 'stdio' ? '已复制' : '复制配置'}
                       </button>
                     </div>
+                    <div className="mcp-popover-setting">
+                      <label className="mcp-popover-toggle" htmlFor="mcp-allow-external-toggle">
+                        <span>允许外部访问（非本机 Host / Origin）</span>
+                        <input
+                          id="mcp-allow-external-toggle"
+                          type="checkbox"
+                          checked={mcpAllowExternal}
+                          disabled={mcpConfigSaving}
+                          onChange={(e) => void handleToggleMcpExternal(e.target.checked)}
+                        />
+                      </label>
+                      <p className="mcp-popover-hint">
+                        {mcpAllowExternal
+                          ? '已放开非本机 Host / Origin 校验，仅建议在可信内网或反代鉴权环境下开启。'
+                          : '默认仅允许 127.0.0.1 / localhost 接入；通过局域网 IP、反代或远程域名访问时请开启。'}
+                      </p>
+                    </div>
                   </div>
                 )}
               </div>
@@ -1633,6 +1689,9 @@ export default function App() {
               onDeletePreset={handleDeletePreset}
               onExportPresetJson={handleExportPresetJson}
               onApplyPreset={handleApplyPreset}
+              getBoneRestQuaternion={(boneName) =>
+                stageRef.current?.getBoneRestQuaternion(boneName) ?? undefined
+              }
             />
           ) : cachedOnly && effectiveRoles.length === 0 && !rolesLoading ? (
             <div className="wardrobe-empty">

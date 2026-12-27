@@ -241,4 +241,94 @@ describe('Local MCP Server & StageBridgeHub', () => {
       expect(fs.readdirSync(cacheDir)).toEqual(cacheEntriesBefore)
     }
   })
+
+  it('toggles external Host and Origin access at runtime via /api/mcp/config', async () => {
+    instance = await startTestMcpServer()
+    const port = instance.port
+
+    const postWithCustomHost = (hostHeader: string, originHeader?: string) =>
+      new Promise<{ status: number; body: string }>((resolve, reject) => {
+        const payload = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' })
+        const headers: Record<string, string | number> = {
+          Host: hostHeader,
+          'Content-Type': 'application/json',
+          'Content-Length': Buffer.byteLength(payload),
+        }
+        if (originHeader) headers.Origin = originHeader
+        const req = http.request(
+          { hostname: '127.0.0.1', port, path: '/mcp', method: 'POST', headers },
+          (res) => {
+            const chunks: Buffer[] = []
+            res.on('data', (c: Buffer) => chunks.push(c))
+            res.on('end', () => {
+              resolve({
+                status: res.statusCode ?? 0,
+                body: Buffer.concat(chunks).toString('utf8'),
+              })
+            })
+          },
+        )
+        req.on('error', reject)
+        req.write(payload)
+        req.end()
+      })
+
+    // Default config is loopback-only
+    const initialCfg = await fetch(`${instance.baseUrl}/api/mcp/config`)
+    expect(initialCfg.status).toBe(200)
+    expect(await initialCfg.json()).toEqual({ allowExternalAccess: false })
+
+    // Non-loopback Host rejected by default
+    const blockedHost = await postWithCustomHost('192.168.1.50:5173', 'http://192.168.1.50:5173')
+    expect(blockedHost.status).toBe(403)
+    expect(blockedHost.body).toContain('Forbidden: MCP endpoint accepts loopback Host only')
+
+    // Invalid config body returns 400
+    const badCfg = await fetch(`${instance.baseUrl}/api/mcp/config`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ allowExternalAccess: 'yes' }),
+    })
+    expect(badCfg.status).toBe(400)
+
+    // Enable external access
+    const enableRes = await fetch(`${instance.baseUrl}/api/mcp/config`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ allowExternalAccess: true }),
+    })
+    expect(enableRes.status).toBe(200)
+    expect(await enableRes.json()).toEqual({ allowExternalAccess: true })
+
+    // Non-loopback Host and Origin now succeed on /mcp
+    const allowedHost = await postWithCustomHost('192.168.1.50:5173', 'http://192.168.1.50:5173')
+    expect(allowedHost.status).toBe(200)
+    expect(JSON.parse(allowedHost.body)).toMatchObject({ jsonrpc: '2.0', id: 1, result: {} })
+
+    // Non-loopback Origin now succeeds on /api/mcp-ws
+    const wsAllowed = await new Promise<boolean>((resolve) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}${MCP_WS_PATH}`, {
+        headers: { Origin: 'http://192.168.1.50:5173' },
+      })
+      ws.on('open', () => {
+        ws.close()
+        resolve(true)
+      })
+      ws.on('unexpected-response', () => resolve(false))
+      ws.on('error', () => resolve(false))
+    })
+    expect(wsAllowed).toBe(true)
+
+    // Disable external access again -> 403 restored
+    const disableRes = await fetch(`${instance.baseUrl}/api/mcp/config`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ allowExternalAccess: false }),
+    })
+    expect(disableRes.status).toBe(200)
+    expect(await disableRes.json()).toEqual({ allowExternalAccess: false })
+
+    const blockedAgain = await postWithCustomHost('192.168.1.50:5173')
+    expect(blockedAgain.status).toBe(403)
+  })
 })
